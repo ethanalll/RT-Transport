@@ -638,12 +638,13 @@ pub fn main(cli: Cli) {
                     .node_idx_offset;
                 for (r, val) in col.iter().enumerate() {
                     pbar.inc(1);
+                    let node_idx = table.node_idx_offset + r as i32;
+                    let node = &mut node_vec[node_idx as usize];
                     if val == AnyValue::Null {
+                        // Keep a fixed index per FK column, without adding a BFS edge.
+                        node.f2p_nbr_idxs.push(-1);
                         continue;
                     }
-
-                    let node_idx = table.node_idx_offset + r as i32;
-                    let node = node_vec.get_mut(node_idx as usize).unwrap();
                     node.is_task_node = table_type != &TableType::Db;
                     node.node_idx = node_idx;
                     node.table_name_idx = table_name_idx;
@@ -813,6 +814,12 @@ pub fn main(cli: Cli) {
             TableInfo {
                 node_idx_offset: table.node_idx_offset,
                 num_nodes: table.df.height() as i32,
+                fk_slots: table.df.iter()
+                    .filter(|col| table.fcol_name_to_ptable_name.contains_key(col.name().as_str())
+                        && col.name() != table.pcol_name.as_deref().unwrap_or("")
+                        && !matches!(col.dtype(), DataType::Datetime(_, _)))
+                    .map(|col| col.name().to_string())
+                    .collect(),
             },
         );
     }

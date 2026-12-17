@@ -1,4 +1,4 @@
-"""Train, resume, and evaluate RT-RoRE (SO(4) Rotary Relational Embedding) for RelRel corpora."""
+"""Train, resume, and evaluate RT-Transport for RelRel corpora."""
 
 import argparse
 import csv
@@ -15,6 +15,8 @@ import torch.distributed as dist
 from sklearn.metrics import r2_score, roc_auc_score
 from torch.nn.parallel import DistributedDataParallel
 
+from . import DEFAULT_FK_SLOTS
+from .comparison import compare, sample_digest, backbone_init_digest
 from .experiment_data import (
     FORECAST_PROTOCOL,
     MINILM,
@@ -24,11 +26,11 @@ from .experiment_data import (
     read_json,
     write_json,
 )
+from .masked_control import MaskedControl
 from .model import RelationalTransformer
 
-# 18 unified-attention blocks match PluRel RT's 19,189,635 parameter budget (19,188,339 params).
-DIMS = {"num_blocks": 18, "d_model": 256, "d_text": 384, "num_heads": 8, "d_ff": 1024}
-EXPECTED_PARAMS = 19_188_339
+DIMS = {"num_blocks": 12, "d_model": 256, "d_text": 384, "num_heads": 8, "d_ff": 1024}
+EXPECTED_PARAMS = 19_208_067
 
 
 def _git_revision() -> str:
@@ -40,32 +42,68 @@ def _git_revision() -> str:
         return "nogit"
 
 
+def runtime(device):
+    from rustler import rustler
+
+    source = hashlib.sha256()
+    for path in sorted((ROOT / "rt").glob("*.py")):
+        source.update(path.read_bytes())
+    source.update((ROOT / "rustler/Cargo.lock").read_bytes())
+    return dict(
+        source_sha256=source.hexdigest(),
+        sampler_sha256=digest(Path(rustler.__file__)),
+        torch=str(torch.__version__),
+        device_type=device.type,
+    )
+
+
 def model_dims(args=None) -> dict:
-    dims = dict(DIMS)
-    if args is not None:
-        dims.update(
-            use_rore=bool(args.rore),
-            use_rel_bias=bool(args.rel_bias),
-            row_pool=bool(args.row_pool),
-            pool_after=int(args.pool_after),
-        )
-    else:
-        dims.update(use_rore=True, use_rel_bias=True, row_pool=False, pool_after=2)
+    control = bool(getattr(args, "masked_control", False))
+    dims = dict(
+        DIMS,
+        attention_layout="independent",
+        max_f2p_nbrs=getattr(args, "fk_slots", DEFAULT_FK_SLOTS),
+        use_rotations=bool(getattr(args, "rotations", not control)),
+        row_pool=bool(getattr(args, "row_pool", False)),
+        pool_after=getattr(args, "pool_after", 2),
+    )
+    if control:
+        dims["masked_control"] = True
     return dims
+
+
+def check_model_config(recorded, expected, source):
+    if recorded != expected:
+        raise ValueError(
+            f"Model settings mismatch in {source}. Check MASKED_CONTROL, FK_SLOTS, ROTATIONS, "
+            "ROW_POOL and POOL_AFTER, or choose a separate RUN and SAVE_DIR."
+        )
 
 
 def build_model(device, args=None):
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    return RelationalTransformer(**model_dims(args)).to(device=device, dtype=dtype)
+    dims = model_dims(args)
+    dims.pop("attention_layout")
+    cls = MaskedControl if dims.pop("masked_control", False) else RelationalTransformer
+    return cls(**dims).to(device=device, dtype=dtype)
 
 
-def load_weights(model, state):
+def load_weights(model, state, *, dims=None):
     if "model" in state:
+        if dims is not None and "config" in state:
+            check_model_config(state["config"].get("model"), dims, "checkpoint")
         state = state["model"]
     for _ in range(2):
         for prefix in ("module.", "_orig_mod."):
             if state and all(name.startswith(prefix) for name in state):
                 state = {name[len(prefix) :]: value for name, value in state.items()}
+    if (
+        isinstance(model, RelationalTransformer)
+        and model.checkpoint_marker not in state
+    ):
+        raise ValueError(
+            f"Incompatible checkpoint. Expected {model.checkpoint_marker}."
+        )
     model.load_state_dict(state, strict=True)
 
 
@@ -107,6 +145,7 @@ def dataset(
         seed=shuffle_seed,
         pre_dir=path,
         forecast_policies=forecast_policies,
+        max_f2p_nbrs=config.get("fk_slots", DEFAULT_FK_SLOTS),
     )
     if not len(data):
         raise ValueError(f"No eligible target rows in {path}")
@@ -125,7 +164,9 @@ def checkpoint_filename(step):
 
 
 def checkpoint_dir(out, save_dir):
-    return save_dir.expanduser().resolve() if save_dir is not None else out / "checkpoints"
+    return (
+        save_dir.expanduser().resolve() if save_dir is not None else out / "checkpoints"
+    )
 
 
 def parse_save_steps(raw):
@@ -157,17 +198,20 @@ def save_state(path, payload):
     temporary.replace(path)
 
 
-def save_step_checkpoint(ckpt_dir, step, model, *, loss, tokens, slots):
+def save_step_checkpoint(ckpt_dir, step, model, *, loss, tokens, slots, dims=None):
     path = ckpt_dir / checkpoint_filename(step)
-    save_state(path, model.state_dict())
     index_path = ckpt_dir / "index.json"
     entries = {}
     if index_path.is_file():
         for entry in read_json(index_path):
+            if dims is not None:
+                check_model_config(entry.get("model"), dims, index_path)
             entries[int(entry["step"])] = entry
+    save_state(path, model.state_dict())
     entries[step] = {
         "step": step,
         "file": path.name,
+        **({"model": dims} if dims is not None else {}),
         "loss": float(loss),
         "tokens": int(tokens),
         "slots": int(slots),
@@ -218,15 +262,10 @@ def train(args, root, out, device, rank, world_size):
             "compile",
         )
     }
-    source = hashlib.sha256()
-    for path in sorted((ROOT / "rt").glob("*.py")):
-        source.update(path.read_bytes())
-    source.update((ROOT / "rustler/Cargo.lock").read_bytes())
     config.update(
-        source_sha256=source.hexdigest(),
+        **runtime(device),
+        backbone_init_sha256=backbone_init_digest(model),
         train_corpus_sha256=digest(corpus),
-        torch=str(torch.__version__),
-        device_type=device.type,
         revision=_git_revision(),
         model=model_dims(args),
         peak_lr=5e-4,
@@ -235,6 +274,8 @@ def train(args, root, out, device, rank, world_size):
     )
     state_path = out / "resume.pt"
     step, epoch, cursor, tokens, slots = 0, 0, 0, 0, 0
+    trace = ""
+    traces = [""] * world_size
     if args.resume and state_path.is_file():
         state = torch.load(state_path, map_location="cpu", weights_only=True)
         if config != state["config"]:
@@ -247,6 +288,12 @@ def train(args, root, out, device, rank, world_size):
         step, epoch, cursor, tokens, slots = (
             state[key] for key in ("step", "epoch", "cursor", "tokens", "slots")
         )
+        traces = state["samples_sha256"]
+        if len(traces) != world_size:
+            # Preserve the old history when resuming with a new worker count.
+            history = hashlib.sha256("".join(traces).encode()).hexdigest()
+            traces = [history] * world_size
+        trace = traces[rank]
         data.sampler.shuffle_py(epoch)
         del state
     elif args.resume:
@@ -261,7 +308,7 @@ def train(args, root, out, device, rank, world_size):
             out.mkdir(parents=True, exist_ok=False)
         write_json(out / "config.json", {**config, "last_launch": layout})
         print(
-            f"Training on {world_size} {device.type.upper()} worker(s), global batch {args.batch}, "
+            f"Training RT-Transport on {world_size} {device.type.upper()} worker(s), global batch {args.batch}, "
             f"batch per worker {layout['batch_per_worker']}",
             flush=True,
         )
@@ -279,7 +326,10 @@ def train(args, root, out, device, rank, world_size):
             epoch += 1
             cursor = 0
             data.sampler.shuffle_py(epoch)
-        batch = batch_for(model, data[cursor])
+        raw = data[cursor]
+        trace = sample_digest(trace, raw)
+        batch = batch_for(model, raw)
+        del raw
         optimizer.zero_grad(set_to_none=True)
         loss, _ = forward(batch)
         valid = batch["masks"].any(dim=1).sum()
@@ -321,8 +371,15 @@ def train(args, root, out, device, rank, world_size):
                 loss=mean_loss,
                 tokens=tokens,
                 slots=slots,
+                dims=config["model"],
             )
-        if primary and (step % args.checkpoint_every == 0 or step == args.steps):
+        save_resume = step % args.checkpoint_every == 0 or step == args.steps
+        if save_resume:
+            if world_size > 1:
+                dist.all_gather_object(traces, trace)
+            else:
+                traces = [trace]
+        if primary and save_resume:
             save_state(
                 state_path,
                 {
@@ -332,6 +389,7 @@ def train(args, root, out, device, rank, world_size):
                     "scheduler": scheduler.state_dict(),
                     "step": step,
                     "launch": layout,
+                    "samples_sha256": traces,
                     "epoch": epoch,
                     "cursor": cursor,
                     "tokens": tokens,
@@ -346,6 +404,8 @@ def train(args, root, out, device, rank, world_size):
                 "steps": step,
                 "nonpadding_tokens": tokens,
                 "context_slots": slots,
+                "samples_sha256": traces,
+                "checkpoint_sha256": digest(out / "model.pt"),
                 **layout,
             },
         )
@@ -416,10 +476,12 @@ def launch_training(args, root, out, device):
 @torch.inference_mode()
 def score(model, data, kind, limit, *, forecast=False):
     preds, targets = [], []
+    trace = ""
     weighted_loss = 0.0
     channel = "boolean" if kind == "clf" else "number"
     for index in range(min(len(data), limit) if limit else len(data)):
         raw_batch = data[index]
+        trace = sample_digest(trace, raw_batch)
         actual = raw_batch["true_batch_size"]
         batch = batch_for(model, raw_batch)
         # The paper sampler wraps the last batch. Evaluate each real row once.
@@ -430,13 +492,13 @@ def score(model, data, kind, limit, *, forecast=False):
         if not (batch["sem_types"][:actual][mask] == expected_type).all():
             raise ValueError(f"Sampler target type disagrees with manifest ({kind})")
         y = batch[f"{channel}_values"][:actual][mask].flatten().float()
-        if forecast:
-            # Keep the label for the scorer and pass only a masked placeholder to RT.
-            focal = batch["is_targets"]
-            if not batch["masks"][focal].all():
-                raise ValueError("Forecast query is missing its target mask")
-            field = f"{channel}_values"
-            batch[field] = batch[field].masked_fill(focal[..., None], 0)
+        # Keep labels exclusively in the scorer for both evaluation protocols.
+        focal = batch["is_targets"]
+        if not batch["masks"][focal].all():
+            protocol = "Forecast" if forecast else "Synthetic"
+            raise ValueError(f"{protocol} query is missing its target mask")
+        field = f"{channel}_values"
+        batch[field] = batch[field].masked_fill(focal[..., None], 0)
         _, output = model(batch)
         predictions = output[channel][:actual][mask].flatten().float()
         if not torch.isfinite(predictions).all() or not torch.isfinite(y).all():
@@ -462,6 +524,7 @@ def score(model, data, kind, limit, *, forecast=False):
         "score": metric,
         "loss": weighted_loss / len(targets),
         "examples": len(targets),
+        "samples_sha256": trace,
     }
 
 
@@ -472,8 +535,9 @@ def evaluate(args, root, out, device):
             raise ValueError("HOLDOUT must be a single directory name")
         pre = root / "synthetic/pre" / args.holdout
         corpus, splits = pre / "corpus.json", ("val",)
-        if not args.checkpoint:
-            train_manifest = read_json(root / "synthetic/pre" / args.corpus / "corpus.json")
+        train_path = root / "synthetic/pre" / args.corpus / "corpus.json"
+        if not args.checkpoint or train_path.is_file():
+            train_manifest = read_json(train_path)
             tunable = {item["seed"] for item in train_manifest["databases"]}
             if tunable & {item["seed"] for item in read_json(corpus)["databases"]}:
                 raise ValueError("Training and holdout seeds intersect")
@@ -493,8 +557,14 @@ def evaluate(args, root, out, device):
     else:
         checkpoint = args.checkpoint or out / "model.pt"
         eval_path = out / f"eval-{evaluation_name(args.eval)}.json"
+    dims = model_dims(args)
+    for path in (out / "config.json", eval_path):
+        if path.is_file():
+            check_model_config(read_json(path).get("model"), dims, path)
     model = build_model(device, args).eval()
-    load_weights(model, torch.load(checkpoint, weights_only=True, map_location="cpu"))
+    load_weights(
+        model, torch.load(checkpoint, weights_only=True, map_location="cpu"), dims=dims
+    )
     records = []
     for split in splits:
         for task in manifest["tasks"]:
@@ -516,6 +586,8 @@ def evaluate(args, root, out, device):
     write_json(
         eval_path,
         {
+            "model": dims,
+            "runtime": runtime(device),
             "checkpoint": str(checkpoint),
             "checkpoint_sha256": digest(checkpoint),
             **({"step": args.step} if args.step is not None else {}),
@@ -551,8 +623,13 @@ def summarize(root, args):
         raise FileNotFoundError(f"No evaluations for {args.eval} under {base}")
     details = {}
     protocols = set()
+    dims = model_dims(args)
     for path in paths:
         result = read_json(path)
+        recorded = result.get("model")
+        if recorded is None and (path.parent / "config.json").is_file():
+            recorded = read_json(path.parent / "config.json").get("model")
+        check_model_config(recorded, dims, path)
         if (
             args.eval != "synthetic"
             and result.get("forecast_protocol") != FORECAST_PROTOCOL
@@ -593,6 +670,8 @@ def summarize(root, args):
         if missing:
             raise ValueError(f"Missing evaluation files for {missing}")
     target = base / f"summary-{name}.csv"
+    model_fields = ("rotations", "row_pool", "pool_after", "fk_slots", "masked_control")
+    model_values = [getattr(args, field, 0) for field in model_fields]
     with target.open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(
@@ -604,11 +683,12 @@ def summarize(root, args):
                 "mean_score",
                 "mean_loss",
                 "scored_tasks",
+                *model_fields,
             ]
         )
         for (corpus, seed), groups in sorted(details.items()):
             for (split, metric), values in sorted(groups.items()):
-                writer.writerow([corpus, seed, split, metric, *values])
+                writer.writerow([corpus, seed, split, metric, *values, *model_values])
     print(target)
 
 
@@ -623,11 +703,9 @@ def default_data_root() -> Path:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=("train", "evaluate", "summarize", "check-model")
+        "command", choices=("train", "evaluate", "summarize", "check-model", "compare")
     )
-    parser.add_argument(
-        "--data-root", type=Path, default=default_data_root()
-    )
+    parser.add_argument("--data-root", type=Path, default=default_data_root())
     parser.add_argument("--corpus", default="global-quantile")
     parser.add_argument("--holdout", default="holdout-val")
     parser.add_argument("--corpora", default="")
@@ -645,8 +723,9 @@ def main():
     parser.add_argument("--save-dir", type=Path)
     parser.add_argument("--step", type=int)
     parser.add_argument("--checkpoint", type=Path)
-    parser.add_argument("--rore", type=int, choices=(0, 1), default=1)
-    parser.add_argument("--rel-bias", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--fk-slots", type=int, default=DEFAULT_FK_SLOTS)
+    parser.add_argument("--masked-control", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--rotations", type=int, choices=(0, 1))
     parser.add_argument("--row-pool", type=int, choices=(0, 1), default=0)
     parser.add_argument("--pool-after", type=int, default=2)
     parser.add_argument("--compile", action="store_true")
@@ -656,11 +735,17 @@ def main():
     )
     parser.add_argument("--eval-batches", type=int)
     args = parser.parse_args()
+    if args.rotations is None:
+        args.rotations = int(not args.masked_control)
+    if args.masked_control and (args.rotations or args.row_pool):
+        parser.error("The masked control requires ROTATIONS=0 and ROW_POOL=0")
     root = args.data_root.expanduser().resolve()
     if min(args.steps, args.batch, args.context, args.width, args.checkpoint_every) < 1:
         parser.error("Training and sampling sizes must be positive")
     if args.save_every < 0:
-        parser.error("--save-every must be nonnegative (0 disables periodic step saves)")
+        parser.error(
+            "--save-every must be nonnegative (0 disables periodic step saves)"
+        )
     try:
         parse_save_steps(args.save_steps)
     except ValueError as exc:
@@ -670,9 +755,12 @@ def main():
             parser.error("--step must be positive")
         if args.checkpoint is not None:
             parser.error("Specify either --step or --checkpoint, not both")
-    if args.row_pool and not (1 <= args.pool_after < DIMS["num_blocks"]):
+    if args.fk_slots < DEFAULT_FK_SLOTS:
+        parser.error(f"--fk-slots must be at least {DEFAULT_FK_SLOTS}")
+    dims = model_dims(args)
+    if args.row_pool and not (1 <= args.pool_after < dims["num_blocks"]):
         parser.error(
-            f"--pool-after must satisfy 1 <= pool_after < {DIMS['num_blocks']} when --row-pool=1"
+            f"--pool-after must satisfy 1 <= pool_after < {dims['num_blocks']} when --row-pool=1"
         )
     if args.eval_batches is not None and args.eval_batches < 1:
         parser.error("Evaluation batch limit must be positive")
@@ -681,35 +769,37 @@ def main():
     if args.command == "summarize":
         summarize(root, args)
         return
+    if args.command == "compare":
+        if args.checkpoint or args.step or args.eval_batches:
+            parser.error("Comparison requires complete evaluation of final weights")
+        run_dir(root, args.corpus, args.seed, args.run)
+        compare(root, args, evaluation_name(args.eval), run_dir)
+        return
     device = torch.device(args.device)
     if device.type == "cpu":
         torch.set_num_threads(2)
     if args.command == "check-model":
-        dims = model_dims(args)
         model = build_model(device, args)
         total_params = sum(p.numel() for p in model.parameters())
-        is_default = (
-            dims["use_rore"]
-            and dims["use_rel_bias"]
-            and not dims["row_pool"]
+        expected = EXPECTED_PARAMS if dims["use_rotations"] else 19_189_635
+        expected += dims["d_model"] if dims["row_pool"] else 0
+        assert total_params == expected, (
+            f"Expected {expected:,} parameters, got {total_params:,}"
         )
-        if is_default:
-            assert total_params == EXPECTED_PARAMS, (
-                f"Expected {EXPECTED_PARAMS:,} parameters, got {total_params:,}"
-            )
         if args.checkpoint:
             load_weights(
                 model,
                 torch.load(args.checkpoint, weights_only=True, map_location="cpu"),
+                dims=dims,
             )
         flags = (
-            f"rore={int(dims['use_rore'])} "
-            f"rel_bias={int(dims['use_rel_bias'])} "
+            f"blocks={dims['num_blocks']} fk_slots={args.fk_slots} masked_control={args.masked_control} "
+            f"rotations={int(dims['use_rotations'])} "
             f"row_pool={int(dims['row_pool'])}"
             + (f" pool_after={dims['pool_after']}" if dims["row_pool"] else "")
         )
         print(
-            f"RT-RoRE ({flags}), {total_params:,} parameters"
+            f"RT-Transport ({flags}), {total_params:,} parameters"
             + ("; strict checkpoint loaded" if args.checkpoint else "")
         )
         return

@@ -2310,10 +2310,9 @@ packages:
   - chardet>=3.0.2,<6 ; extra == 'use-chardet-on-py3'
   requires_python: '>=3.9'
 - pypi: ./
-  name: rt
+  name: rt-transport
   version: 0.1.0
-  sha256: 9a943ba9cf4ce95791d1028dcdba18230a22e6490aa5d83b03e7b57094baba1e
-  requires_python: ==3.12
+  requires_python: '>=3.12,<3.13'
   editable: true
 - conda: https://conda.anaconda.org/conda-forge/linux-64/rust-1.87.0-h1a8d7c4_0.conda
   sha256: b1b3309f0855dd06f40ff4a16722a6be0a1747526da4da1d80af422fe2c20fee

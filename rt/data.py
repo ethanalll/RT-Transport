@@ -2,12 +2,13 @@ import json
 from functools import cache
 from pathlib import Path
 
-import ml_dtypes
+import ml_dtypes  # noqa: F401 - register bfloat16 with NumPy for the native sampler
 import numpy as np
 import torch
 from rustler import Sampler
 from torch.utils.data import Dataset
 
+from . import DEFAULT_FK_SLOTS
 from .experiment_data import forecast_policy
 from .tasks import forecast_clf_tasks, forecast_reg_tasks
 
@@ -56,12 +57,15 @@ class RelationalDataset(Dataset):
         seed,
         pre_dir=None,
         forecast_policies=None,
+        max_f2p_nbrs=DEFAULT_FK_SLOTS,
     ):
         pre_dir = Path(pre_dir or Path.home() / "scratch/pre").expanduser().resolve()
         dataset_tuples = []
         target_column_indices = []
         drop_column_indices = []
         policies = []
+        self.max_f2p_nbrs = max_f2p_nbrs
+        tables_by_db = {}
 
         for db_name, table_name, target_column, split, columns_to_drop in tasks:
             if forecast_policies is not None:
@@ -77,9 +81,17 @@ class RelationalDataset(Dataset):
             elif split == "test":
                 split = "Test"
 
-            table_info_path = pre_dir / db_name / "table_info.json"
-            with open(table_info_path) as f:
-                table_info = json.load(f)
+            if db_name not in tables_by_db:
+                with (pre_dir / db_name / "table_info.json").open() as f:
+                    tables_by_db[db_name] = json.load(f)
+                for key, desc in tables_by_db[db_name].items():
+                    required = len(desc.get("fk_slots", []))
+                    if required > max_f2p_nbrs:
+                        raise ValueError(
+                            f"{db_name}/{key} needs FK_SLOTS>={required} "
+                            f"(configured {max_f2p_nbrs})"
+                        )
+            table_info = tables_by_db[db_name]
 
             table_info_key = (
                 f"{table_name}:Db"
@@ -113,6 +125,7 @@ class RelationalDataset(Dataset):
             seed=seed,
             target_columns=target_column_indices,
             columns_to_drop=drop_column_indices,
+            **({"max_f2p_nbrs": max_f2p_nbrs} if max_f2p_nbrs != DEFAULT_FK_SLOTS else {}),
             **({"forecast_policies": policies} if any(policies) else {}),
         )
 
@@ -150,7 +163,7 @@ class RelationalDataset(Dataset):
         out["col_name_idxs"] = out["col_name_idxs"].view(-1, self.seq_len)
         out["class_value_idxs"] = out["class_value_idxs"].view(-1, self.seq_len)
 
-        out["f2p_nbr_idxs"] = out["f2p_nbr_idxs"].view(-1, self.seq_len, 5)
+        out["f2p_nbr_idxs"] = out["f2p_nbr_idxs"].view(-1, self.seq_len, self.max_f2p_nbrs)
         out["number_values"] = out["number_values"].view(-1, self.seq_len, 1)
         out["datetime_values"] = out["datetime_values"].view(-1, self.seq_len, 1)
         out["boolean_values"] = (

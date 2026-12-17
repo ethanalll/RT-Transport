@@ -2,7 +2,7 @@
 # (`requirements-experiments.txt`, torch==2.8.0). The Pixi table below is kept
 # for upstream `rt-v1` reference compatibility.
 [project]
-name = "rt"
+name = "rt-transport"
 requires-python = ">=3.12,<3.13"
 version = "0.1.0"
 
@@ -10,12 +10,15 @@ version = "0.1.0"
 build-backend = "hatchling.build"
 requires = ["hatchling"]
 
+[tool.hatch.build.targets.wheel]
+packages = ["rt"]
+
 [tool.pixi.workspace]
 channels = ["conda-forge"]
 platforms = ["linux-64"]
 
 [tool.pixi.pypi-dependencies]
-rt = { path = ".", editable = true }
+rt-transport = { path = ".", editable = true }
 sentence_transformers = "*"
 torch = "==2.6.0"
 wandb = "*"

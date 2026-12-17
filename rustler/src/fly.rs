@@ -65,11 +65,11 @@ struct Slices<'a> {
 }
 
 impl Vecs {
-    fn new(batch_size: usize, seq_len: usize, true_batch_size: usize, d_text: usize) -> Self {
+    fn new(batch_size: usize, seq_len: usize, true_batch_size: usize, d_text: usize, fk_slots: usize) -> Self {
         let l = batch_size * seq_len;
         Self {
             node_idxs: vec![-1; l],
-            f2p_nbr_idxs: vec![-1; l * MAX_F2P_NBRS],
+            f2p_nbr_idxs: vec![-1; l * fk_slots],
             table_name_idxs: vec![0; l],
             col_name_idxs: vec![0; l],
             class_value_idxs: vec![-1; l],
@@ -92,10 +92,11 @@ impl Vecs {
         &mut self,
         seq_len: usize,
         d_text: usize,
+        fk_slots: usize,
     ) -> impl Iterator<Item = Slices<'_>> {
         izip!(
             self.node_idxs.chunks_exact_mut(seq_len),
-            self.f2p_nbr_idxs.chunks_exact_mut(seq_len * MAX_F2P_NBRS),
+            self.f2p_nbr_idxs.chunks_exact_mut(seq_len * fk_slots),
             self.table_name_idxs.chunks_exact_mut(seq_len),
             self.col_name_idxs.chunks_exact_mut(seq_len),
             self.class_value_idxs.chunks_exact_mut(seq_len),
@@ -265,6 +266,7 @@ pub struct Sampler {
     items: Vec<Item>,
     ctx_len: usize,
     max_bfs_width: usize,
+    fk_slots: usize,
     epoch: u64,
     d_text: usize,
     seed: u64,
@@ -278,7 +280,7 @@ pub struct Sampler {
 impl Sampler {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (dataset_tuples, batch_size, rank, world_size, ctx_len, max_bfs_width, embedding_model, d_text, seed, target_columns, columns_to_drop, pre_dir, forecast_policies=None))]
+    #[pyo3(signature = (dataset_tuples, batch_size, rank, world_size, ctx_len, max_bfs_width, embedding_model, d_text, seed, target_columns, columns_to_drop, pre_dir, forecast_policies=None, max_f2p_nbrs=None))]
     fn new(
         dataset_tuples: Vec<(String, i32, i32)>,
         batch_size: usize,
@@ -293,7 +295,10 @@ impl Sampler {
         columns_to_drop: Vec<Vec<i32>>,
         pre_dir: String,
         forecast_policies: Option<Vec<Option<(bool, i64, i32)>>>,
+        max_f2p_nbrs: Option<usize>,
     ) -> Self {
+        let fk_slots = max_f2p_nbrs.unwrap_or(MAX_F2P_NBRS);
+        assert!(fk_slots > 0);
         let forecast_policies = forecast_policies.unwrap_or_else(|| vec![None; dataset_tuples.len()]);
         assert_eq!(forecast_policies.len(), dataset_tuples.len());
         let forecast_policies = forecast_policies
@@ -356,6 +361,7 @@ impl Sampler {
             items: Vec::new(), // Will be populated by create_items
             ctx_len,
             max_bfs_width,
+            fk_slots,
             epoch,
             d_text,
             seed,
@@ -425,10 +431,10 @@ impl Sampler {
         let start = (batch_idx * self.world_size + self.rank) * self.batch_size;
         let true_batch_size = self.batch_size.min(self.items.len().saturating_sub(start));
 
-        let mut vecs = Vecs::new(self.batch_size, self.ctx_len, true_batch_size, self.d_text);
+        let mut vecs = Vecs::new(self.batch_size, self.ctx_len, true_batch_size, self.d_text, self.fk_slots);
 
         // Parallelize batch processing across sequences
-        vecs.chunks_exact_mut(self.ctx_len, self.d_text)
+        vecs.chunks_exact_mut(self.ctx_len, self.d_text, self.fk_slots)
             .enumerate()
             .for_each(|(i, slices)| {
                 // Keep the paper's fixed-size batches, wrapping the final batch.
@@ -552,9 +558,12 @@ impl Sampler {
 
         slices.node_idxs[*seq_i] = node.node_idx.into();
 
-        assert!(node.f2p_nbr_idxs.len() <= MAX_F2P_NBRS);
+        assert!(
+            node.f2p_nbr_idxs.len() <= self.fk_slots,
+            "Set FK_SLOTS to at least {} to keep every reference", node.f2p_nbr_idxs.len()
+        );
         for (j, f2p_nbr_idx) in node.f2p_nbr_idxs.iter().enumerate() {
-            slices.f2p_nbr_idxs[*seq_i * MAX_F2P_NBRS + j] = f2p_nbr_idx.into();
+            slices.f2p_nbr_idxs[*seq_i * self.fk_slots + j] = f2p_nbr_idx.into();
         }
 
         slices.table_name_idxs[*seq_i] = node.table_name_idx.into();
@@ -782,6 +791,7 @@ pub fn main(cli: Cli) {
         vec![-1; 1],                // target_columns
         vec![Vec::<i32>::new()],    // columns_to_drop
         format!("{}/scratch/pre", var("HOME").unwrap()),
+        None,
         None,
     );
     println!("Sampler loaded in {:?}", tic.elapsed());

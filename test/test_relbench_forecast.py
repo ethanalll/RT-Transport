@@ -9,7 +9,7 @@ import pandas as pd
 import torch
 from relbench.base import Table
 
-from rt.experiment import dataset, score
+from rt.experiment import batch_for, dataset, score
 from rt.experiment_data import MINILM, ROOT, forecast_policy, relbench_tasks
 from rt.model import RelationalTransformer
 
@@ -348,6 +348,68 @@ class RelBenchForecastTest(unittest.TestCase):
                     batch["node_idxs"][row, ~batch["is_padding"][row]].tolist()
                 )
         self.assertTrue(review_rows <= reached)
+
+    def test_transport_six_fk_slots_preserve_null_gaps_and_parallel_edges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            save(raw / "db" / "users.parquet", {"id": [0, 1], "age": [20.0, 30.0]}, pk="id")
+            # The first row skips two roles. Both rows refer to the same user
+            # through multiple roles and both use the sixth slot.
+            refs = [[None, 0, 1, None, 0, 1], [1, 0, 1, 0, 1, 0]]
+            roles = {
+                f"role_{i}": pd.array(values, dtype="Int64")
+                for i, values in enumerate(zip(*refs))
+            }
+            save(
+                raw / "db" / "orders.parquet",
+                {"id": [0, 1], **roles, "cost": [1.0, 5.0]},
+                pk="id",
+                fk={role: "users" for role in roles},
+            )
+            cache = root / "pre" / DB
+            subprocess.run(
+                [str(self.native), "pre", DB, "--input-dir", str(raw), "--output-dir", str(cache)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            texts = json.loads((cache / "text.json").read_text())
+            (cache / f"text_emb_{MINILM}.bin").write_bytes(bytes(len(texts) * 384 * 2))
+            tables = json.loads((cache / "table_info.json").read_text())
+            self.assertEqual(tables["orders:Db"]["fk_slots"], list(roles))
+            tasks = [[DB, "orders", "cost", [], "reg"]]
+            with self.assertRaisesRegex(ValueError, "FK_SLOTS>=6"):
+                dataset(cache.parent, tasks, "train", CONFIG, shuffle_seed=0)
+
+            config = {**CONFIG, "fk_slots": 6}
+            data = dataset(cache.parent, tasks, "train", config, shuffle_seed=0)
+            batch = data[0]
+            self.assertEqual(batch["f2p_nbr_idxs"].shape, (2, CONFIG["context"], 6))
+            start = tables["users:Db"]["node_idx_offset"]
+            focal = batch["is_targets"]
+            orders = batch["node_idxs"][focal] - tables["orders:Db"]["node_idx_offset"]
+            self.assertCountEqual(orders.tolist(), [0, 1])
+            for row, links in zip(orders.tolist(), batch["f2p_nbr_idxs"][focal].tolist()):
+                self.assertEqual(links, [-1 if v is None else start + v for v in refs[row]])
+
+            torch.manual_seed(0)
+            model = RelationalTransformer(
+                num_blocks=2, d_model=16, d_text=384,
+                num_heads=2, d_ff=32, max_f2p_nbrs=6,
+            )
+            inputs = batch_for(model, batch)
+            loss, a = model(inputs)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            angles = model.blocks[0].angles.grad
+            self.assertEqual(angles.shape[0], 4)
+            self.assertTrue(torch.isfinite(angles).all())
+            self.assertGreater(angles[1].abs().sum().item(), 0.0)
+            # The binary predicate is invariant to FK slot order.
+            permuted = dict(inputs, f2p_nbr_idxs=inputs["f2p_nbr_idxs"].flip(-1))
+            _, b = model(permuted)
+            torch.testing.assert_close(a["number"], b["number"])
 
     def test_tiny_context_retains_wide_seed_target_cell(self):
         with tempfile.TemporaryDirectory() as tmp:

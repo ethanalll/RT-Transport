@@ -1,167 +1,74 @@
-# Relational Transformer
+# RT-Transport
 
-**RelRel experiments:** Use the [experiment runbook](EXPERIMENTS.md) for the RoRE-enabled Relational Transformer and the Make targets for staged data and training (`DATA` defaults to `/local/eb/$USER/relrel-rt` when `/local/eb` exists, otherwise `~/scratch/relrel-rt`). The runbook's `make evaluate` command uses leakage-corrected RelBench forecast contexts. For the original leaderboard checkpoints and workflow below, check out upstream `rt-v1`.
+RT-Transport trains a relational transformer on [RelRel](../relrel/) databases and evaluates it on disjoint synthetic data or RelBench forecasting tasks. The default model has **12 blocks and 19,208,067 parameters**. The Python import path remains `rt`.
 
+## How a block reads a database
 
-This repository provides a reference implementation
-for the **ICLR 2026** paper: [Relational Transformer: Toward Zero-Shot Foundation Models for Relational Data](https://arxiv.org/abs/2510.06377).
+Each cell starts as one token. Each of the three attention stages has its own query, key, value and output projections, Q/K RMSNorm, pre-normalization and residual connection. One SwiGLU feed-forward network follows the three updates.
 
-**Exciting news!** Our follow-up work improves the pretraining and architecture for Relational Transformer. Please check out the [code](https://github.com/snap-stanford/plurel) for the paper [PluRel: Synthetic Data unlocks Scaling Laws for Relational Foundation Models](https://arxiv.org/abs/2602.04029).
+**Every valid query attends to every valid key in each stage.** The relationship between two cells selects a transformation of the key before the dot product. Only padding is excluded from attention. Label masking and forecast cutoffs remain in force.
 
+| Stage | Identity | Learned rotation |
+| --- | --- | --- |
+| Column | Same table and column | One rotation for every other pair |
+| Feature | Same row, including self-links | One rotation when the query row references the key row, a second for all remaining pairs |
+| Neighbor | Key row references query row | One rotation for every other pair |
 
-## Overview
+Each head in each block learns four block-diagonal SO(4) rotations. Values pass through unchanged by the rotations. A single softmax gives each key one entry, with no structural bias. If an order references one person as both buyer and seller, each of that person’s cells still appears once. A row without children still attends to the whole context.
 
-_🥇 Foundation Model Capabilities of Relational Transformer:_
+**Checkpoint change.** Start a fresh run. Checkpoints from the previous weight-sharing architecture are incompatible.
 
-![Foundation Model Capabilities of Relational Transformer](assets/intro2.png "Foundation Model Capabilities of Relational Transformer")
+## Comparing against masked RT
 
-_🤖 Overview of the Relational Transformer Architecture:_
+The [paired experiment](EXPERIMENTS.md#paired-comparison-with-masked-rt) runs a masked control with the original RT architecture, unrotated full attention, and full attention with rotations. The first two models each have 19,189,635 parameters. Rotations add 18,432 learned scalars. All three use the same initial backbone weights, attention implementation, optimizer and data budget. The default model always uses full attention.
 
-![Overview of the Relational Transformer Architecture](assets/intro1.png "Overview of the Relational Transformer Architecture")
+Use `make train-paired`, `make evaluate-paired` and `make compare` with the same `RUN`, `CORPUS`, `SEED` and `DATA_SEED`. The comparison checks the actual sample order, final weights and task coverage. The masked control is tested directly against the original [PluRel-compatible RT](../relational-transformer/) with the same initialization.
 
+## Quick start
 
-## Installation
+Run from `RT-Transport/` with `uv`, `rustup` and `pixi` available. Use a fresh absolute `DATA` path shared with the sibling RelRel checkout. The following commands run a tiny CPU experiment. The first preprocessing pass downloads MiniLM unless you provide `MODEL_PATH`.
 
-1. Install pixi [https://pixi.sh/latest/#installation](https://pixi.sh/latest/#installation).
+```sh
+make setup
+make native
+make check-model DEVICE=cpu
+.venv/bin/python -m unittest discover -s test
 
-2. Clone and install the repository:
-```bash
-git clone https://github.com/snap-stanford/relational-transformer
-cd relational-transformer
-pixi install
-# compile and install the rust sampler
-cd rustler
-pixi run maturin develop --uv --release
+export DATA="$HOME/scratch/rt-transport-smoke"
+(cd ../relrel && pixi install)
+make -C ../relrel generate NAME=global-quant DAG=global DECODING=quantile TINY=1 COUNT=4
+make -C ../relrel generate NAME=holdout-val DAG=global DECODING=quantile TINY=1 COUNT=4 SEED_START=100000
+
+make preprocess-synthetic CORPUS=global-quant EMBED_DEVICE=cpu
+make preprocess-synthetic CORPUS=holdout-val EMBED_DEVICE=cpu
+make train CORPUS=global-quant RUN=smoke DEVICE=cpu BATCH=4 CONTEXT=64 STEPS=6 CHECKPOINT_EVERY=2
+make evaluate CORPUS=global-quant RUN=smoke DEVICE=cpu BATCH=4 CONTEXT=64 EVAL=synthetic HOLDOUT=holdout-val
+make summarize RUN=smoke EVAL=synthetic
 ```
 
+The summary is written to `$DATA/runs/smoke/summary-synthetic.csv`. Use a new `RUN` name for a fresh experiment. For GPU and Slurm jobs, checkpointing, ablations, and RelBench evaluation, see [EXPERIMENTS.md](EXPERIMENTS.md).
 
-## Data Preparation
+## Model settings
 
-1. Download the datasets and tasks from Relbench:
-```bash
-cd .. # back to the root of the repository
-pixi run python scripts/download_relbench.py
-```
+| Make option | Default | Effect |
+| --- | --- | --- |
+| `FK_SLOTS` | `5` | Set to at least the maximum number of foreign keys in any training or evaluation table. |
+| `ROTATIONS` | `1` | Set to `0` to run ordinary full attention with independent projections in each stage. |
+| `MASKED_CONTROL` | `0` | Set to `1` only for the isolated masked control. This defaults to `ROTATIONS=0` and requires `ROW_POOL=0`. |
+| `ROW_POOL` | `0` | Set to `1` to pool non-target cells within each row. |
+| `POOL_AFTER` | `2` | Number of full cell-level blocks before pooling. |
 
-2. Link the cache repository
-```bash
-mkdir ~/scratch
-ln -s ~/.cache/relbench ~/scratch/relbench
-```
+Keep these settings consistent across training, evaluation and summary. The model checks all non-null FK slots. Slot order and duplicate references have no effect on the pair categories.
 
-3. Preprocessing (per database):
-```bash
-cd rustler
-pixi run cargo run --release -- pre rel-f1
-```
+## Upstream work
 
-4. Text embedding (per database):
-
-```bash
-pixi run python -m rt.embed rel-f1
-```
-
-> [!NOTE]
-> Steps 3. and 4. should be run for all databases: \
-> `rel-amazon`, `rel-avito`, `rel-event`, `rel-f1`, `rel-hm`, `rel-stack`, `rel-trial`
-
-## Download Preprocessed Data
-This project’s preprocessed data is hosted at [hvag976/relational-transformer](https://huggingface.co/datasets/hvag976/relational-transformer/tree/main) on the Hugging Face Hub. You can directly use this data and skip the data preparation step.
-
-1. Install the CLI
-```bash
-pip install -U huggingface_hub
-```
-
-2. Create the destination
-```bash
-mkdir -p ~/scratch/pre
-```
-
-3. Download the repository contents into ~/scratch/pre
-```bash
-huggingface-cli download hvag976/relational-transformer \
-  --repo-type dataset \
-  --local-dir ~/scratch/pre \
-  --local-dir-use-symlinks False
-```  
-
-## Download Pretrained Checkpoints
-
-This project's pretrained model checkpoints are hosted at [rishabh-ranjan/relational-transformer](https://huggingface.co/rishabh-ranjan/relational-transformer/tree/main) on the Hugging Face Hub. You can directly use these checkpoints and skip the pretraining step.
-
-Four kinds of checkpoints are provided:
-- `pretrain_<dataset>_<task>.pt`: pretrained with `<dataset>` held out.
-- `contd-pretrain_<dataset>_<task>.pt`: obtained by continued pretraining of `pretrain_<dataset>_<task>.pt` on `<dataset>` with `<task>` held out.
-- `finetune-from-{pretrain,contd-pretrain}_<dataset>_<task>.pt`: fine-tuned checkpoints behind the replicated "RT | pretrained + fine-tuned" cells on the [RelBench leaderboard](https://relbench.stanford.edu/leaderboard/). The board reports the per-task best over fine-tuning from the plain-pretraining vs continued-pretraining init; the file provided is the winning init for that task. Regression fine-tuning uses val-NMAE (MAE / train-split std) best-checkpoint selection, matching the leaderboard metric; numbers are full official test split. Cells without a file here are the paper's own pretrain-init fine-tuning numbers (reproduce via `scripts/example_finetune.py`).
-- rel-event checkpoints (`pretrain_rel-event_<task>.pt`, `contd-pretrain_rel-event_<task>.pt`): rel-event was not covered by the original release; these produce the leaderboard's RT rel-event cells.
-
-To use, pass the checkpoint path to the `load_ckpt_path` argument of the training scripts.
-
-1. Install the Hugging Face CLI (if not already installed):
-```bash
-pip install -U huggingface_hub
-```
-
-2. Download all checkpoints:
-```bash
-mkdir -p ~/scratch/rt_ckpts
-huggingface-cli download rishabh-ranjan/relational-transformer \
-  --repo-type model \
-  --local-dir ~/scratch/rt_ckpts \
-  --local-dir-use-symlinks False
-```
-
-3. Download a specific checkpoint:
-```bash
-mkdir -p ~/scratch/rt_ckpts
-huggingface-cli download rishabh-ranjan/relational-transformer \
-  --repo-type model \
-  --include "pretrain_rel-amazon_user-churn.pt" \
-  --local-dir ~/scratch/rt_ckpts \
-  --local-dir-use-symlinks False
-```
-
-
-## Experiments
-
-First setup `wandb` with `pixi run wandb login` or `pixi run wandb disabled`. The following example commands replicate the results for `rel-amazon/user-churn` from the paper.
-
-* Pretrain on all datasets with `rel-amazon` held-out
-(takes about 2 hours on 8xA100 GPUs):
-```bash
-pixi run torchrun --standalone --nproc_per_node=8 scripts/example_pretrain.py
-```
-
-* Continued pretrain
-from best checkpoint obtained above
-on all `rel-amazon` tasks
-with `user-churn` held-out
-(takes about 15 minutes on 8xA100 GPUs):
-```bash
-pixi run torchrun --standalone --nproc_per_node=8 scripts/example_contd_pretrain.py
-```
-
-* Finetune
-from best checkpoint obtained above
-on `rel-amazon/user-churn` task only
-(takes about 1.5 hours on 8xA100 GPUs):
-```bash
-pixi run torchrun --standalone --nproc_per_node=8 scripts/example_finetune.py
-```
-
-
-
-## Citation
-
-Please cite our paper as:
+RT-Transport builds on [Relational Transformer](https://arxiv.org/abs/2510.06377) and [PluRel](https://github.com/snap-stanford/plurel). Use the sibling `../relational-transformer/` checkout for published PluRel weights.
 
 ```bibtex
 @inproceedings{ranjan2025relationaltransformer,
-    title={{Relational Transformer:} Toward Zero-Shot Foundation Models for Relational Data}, 
+    title={{Relational Transformer:} Toward Zero-Shot Foundation Models for Relational Data},
     author={Rishabh Ranjan and Valter Hudovernik and Mark Znidar and Charilaos Kanatsoulis and Roshan Upendra and Mahmoud Mohammadi and Joe Meyer and Tom Palczewski and Carlos Guestrin and Jure Leskovec},
     booktitle={The Fourteenth International Conference on Learning Representations},
     year={2026}
 }
 ```
-

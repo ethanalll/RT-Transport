@@ -1,4 +1,4 @@
-# RelRel experiments on PluRel RT
+# RelRel experiments on RT-Transport
 
 Every synthetic corpus is named directly by `CORPUS` (no `SUITE`/`ARM`/`SPLIT` indirection). Generate corpora in `../relrel/` by specifying hyperparameters directly (`DAG=local|global`, `DECODING=original|quantile`, `SAMPLER=family|direct`, `MAX_HOPS=1|2`, etc.), then preprocess, train, evaluate, and summarize here using the same `DATA` root. Start with Amazon's four tasks and a disjoint synthetic holdout corpus; use `EVAL=all` for the paper's 18 RelBench tasks.
 
@@ -28,7 +28,82 @@ make native
 make check-model DEVICE=cpu
 ```
 
-The repository pins the Rust toolchain to 1.88.0 for the archived dependency lock. Set `CARGO_BUILD_JOBS` to limit the build's CPU and memory use. `make setup` installs the experiment dependencies into `.venv`. The native build installs the sampler extension and produces the preprocessing executable. Use `NATIVE_BIN=/path/to/rustler` if your Cargo build writes elsewhere. Pass `CHECKPOINT=/path/to/published.pt` to `make check-model DEVICE=cpu` to verify strict compatibility with the published PluRel weights.
+The repository pins the Rust toolchain to 1.88.0 for the archived dependency lock. Set `CARGO_BUILD_JOBS` to limit the build's CPU and memory use. `make setup` installs the experiment dependencies into `.venv`. The native build installs the sampler extension and produces the preprocessing executable. Use `NATIVE_BIN=/path/to/rustler` if your Cargo build writes elsewhere. Check weights with `make check-model DEVICE=cpu CHECKPOINT=/path/to/model.pt` and the matching model flags. For published PluRel weights use the sibling `../relational-transformer/` checkout.
+
+## Directed transport
+
+The default model has 12 blocks and **19,208,067 parameters** at any supported FK width. Each block runs three sequential pre-normalized residual stages with independent Q/K/V/output projections and head-level Q/K RMSNorm, followed by one SwiGLU. All three stages use full attention within each sampled context.
+
+| Stage | Identity | Learned rotation |
+| --- | --- | --- |
+| Column | Same table and column | One rotation for every other pair |
+| Feature | Same row, including self-links | One rotation when the query row references the key row, a second for all remaining pairs |
+| Neighbor | Key row references query row | One rotation for every other pair |
+
+For each head, select the key transform `Rᵢⱼ` from the table above and compute `sᵢⱼ = qᵢᵀ Rᵢⱼ kⱼ / √d_head`. The output is `Σⱼ softmaxⱼ(sᵢⱼ) vⱼ` over all valid keys, including unrelated cells. Values are unrotated. There is no structural logit bias. Four learned block-diagonal SO(4) transforms are independent per head and block. The predicates are exact, but a rotation can raise or lower a score and cannot force exclusion. With zero queries the distribution is uniform over valid keys.
+
+A foreign key matches if any non-null slot points to the other row. Multiple matches produce one entry. Same-row identity takes precedence at the feature stage. In the neighbor stage a query with no children uses the learned rotation for every key. The native sampler still collects a bounded BFS context and enforces forecast visibility before the model runs.
+
+Keep `FK_SLOTS`, `ROTATIONS`, `ROW_POOL` and `POOL_AFTER` consistent across training, resume, checkpoint checks, evaluation and summary. For the rotation-only comparison, use separate run names with `ROTATIONS=1` and `ROTATIONS=0`, identical seeds and `ROW_POOL=0`. Common weights initialize identically. The control uses ordinary full attention. Optional `ROW_POOL=1 POOL_AFTER=2` compresses non-target cells after two blocks and recomputes categories for the remaining tokens.
+
+**Example** after generating and preprocessing `global-quant` and `holdout-val` with the shared `DATA` root below, run from `RT-Transport/` in a GPU allocation.
+
+```sh
+export FK_SLOTS=5
+make train RUN=transport-pilot CORPUS=global-quant SEED=0 GPUS=4 BATCH=128 STEPS=1908
+make evaluate RUN=transport-pilot CORPUS=global-quant SEED=0 EVAL=synthetic HOLDOUT=holdout-val BATCH=32
+make summarize RUN=transport-pilot EVAL=synthetic
+```
+
+The implementation rotates keys once per category. It selects scalar scores before softmax, avoiding per-pair rotation matrices. Attention remains quadratic in context length. Queries are processed in chunks of 128 against the complete key sequence. For longer sequences, backpropagation recomputes score chunks to reduce activation storage. Measure memory and throughput before scaling a GPU job.
+
+For a full CPU smoke run use `TINY=1 COUNT=4` during generation, `EMBED_DEVICE=cpu` during preprocessing and the following commands.
+
+```sh
+export DEVICE=cpu BATCH=4 CONTEXT=64
+make train RUN=transport-smoke CORPUS=global-quant STEPS=6 CHECKPOINT_EVERY=2 SAVE_EVERY=3
+make evaluate RUN=transport-smoke CORPUS=global-quant EVAL=synthetic HOLDOUT=holdout-val EVAL_BATCHES=1
+make summarize RUN=transport-smoke EVAL=synthetic
+```
+
+## Paired comparison with masked RT
+
+All three models use the original 12-block RT backbone. Each block contains three independent pre-norm residual attention stages and one SwiGLU. Each stage has its own Q/K/V/O and Q/K RMSNorm. All use the same chunked score calculation, softmax precision and recomputation. Pooling stays off. Only the experimental control uses hard structural exclusion.
+
+| Run suffix | Settings for individual commands | Parameters | What changes |
+| --- | --- | ---: | --- |
+| `-masked` | `MASKED_CONTROL=1 ROTATIONS=0` | 19,189,635 | Original column, feature and neighbor visibility |
+| `-full` | `ROTATIONS=0` | 19,189,635 | Remove structural exclusion and keep all valid cells visible |
+| `-rotated` | `ROTATIONS=1` | 19,208,067 | Add four SO(4) transforms per block and head |
+
+The masked control permits same-table, same-column keys at the column stage. Feature permits the same row and referenced parents. Neighbor permits referencing children, with zero update for an empty neighborhood. All three models initialize the backbone in the original RT order. The rotated model initializes its SO(4) parameters last. The sibling equivalence test checks the initial weights, masks, outputs, loss and gradients against unmodified RT. The sibling uses a different attention kernel, so small rounding differences are expected.
+
+After preprocessing once, run the following from RT-Transport with a shared absolute `DATA` root. This example uses one GPU allocation with four workers for training and one GPU for evaluation. Each paired target runs its three jobs in sequence. Choose the same training budget and seeds in advance for every model.
+
+```sh
+export CORPUS=global-quant RUN=paired DATA_SEED=0 CONTEXT=1024 WIDTH=128 FK_SLOTS=5
+export EVAL=synthetic HOLDOUT=holdout-val
+for seed in 0 1 2; do
+    make train-paired SEED="$seed" GPUS=4 STEPS=1908 BATCH=128 || exit 1
+    make evaluate-paired SEED="$seed" BATCH=32 || exit 1
+    make compare SEED="$seed" || exit 1
+done
+```
+
+For local verification use `DEVICE=cpu GPUS=1 STEPS=6 BATCH=4 CONTEXT=64` and tiny disjoint corpora. For RelBench, repeat evaluation and comparison with `EVAL=amazon` or `EVAL=all` after forecast preprocessing. Keep the worker layout fixed across runs. For a partial launch, resume an individual run with its suffix, settings from the table and `RESUME=1`. Paired targets use per-run checkpoint directories.
+
+To cross-check the masked control with the original attention kernel for a seed, use the same exported variables and budgets in the sibling checkout. This requires a shared compatible cache with at most five FK slots. Use a distinct run name and compare these results separately.
+
+```sh
+make -C ../relational-transformer train RUN="$RUN-original" SEED=0 GPUS=4 STEPS=1908 BATCH=128
+make -C ../relational-transformer evaluate RUN="$RUN-original" SEED=0 BATCH=32
+```
+
+`make compare` writes `runs/<RUN>-comparison/<CORPUS>/seed-<SEED>/comparison-<eval>.json`. It requires fresh runs from this version and checks the initial backbone weights, training settings, sampler binary, code and corpus hashes, per-worker sample order, consumed tokens, evaluation protocol, final checkpoint hash, tasks and example counts. Sample hashes cover IDs, FK slots, masks and scalar values. Dense text embeddings rely on the shared preprocessed cache. Step snapshots and limited evaluations are excluded.
+
+Read the per-seed task averages within each split and metric. **Full minus masked** isolates removing the masks. **Rotated minus full** measures adding the relation encoding. **Rotated minus masked** measures the whole replacement. Higher AUROC and R² and lower loss are better. Constant targets count only toward loss. Report paired differences across all planned seeds, keep validation separate from test, and avoid selecting a different checkpoint for each model.
+
+This matches examples and optimizer steps. Rotations add 18,432 parameters (0.096%) and extra key dot products. Report peak memory, throughput and wall time separately on identical hardware for any efficiency claim. Tiny CPU runs verify correctness only.
 
 ## 1. Generate and export in RelRel
 
@@ -48,6 +123,8 @@ make generate NAME=holdout-val       DAG=global DECODING=quantile COUNT=16 SEED_
 
 `EXPORT_CAT` is orthogonal to `DECODING`: `plurel_bool` (default) matches PluRel v1.0.0 binarization, `text` exports binary `[0, 1]` as `bool` and multiclass categoricals as distinct whole-word `all-MiniLM-L12-v2` tokens (`SemType::Text` context in RT), and `raw_int` keeps multiclass integer codes as `int64`. Use a different `DATA` root and add `TINY=1 COUNT=4` for a smoke test. Keep training and holdout seed ranges disjoint.
 
+All generator settings use the same exported Parquet and task manifest. RelRel's `ROW_POOLING=mean|sum` governs data generation independently of RT's `ROW_POOL`. For custom schemas with `MAX_FKS>5` or `MAX_FKS=0` (uncapped), set `FK_SLOTS` to at least the largest FK count in any table across training and evaluation, with a minimum of five. For example, use `FK_SLOTS=7` throughout for a seven-FK schema. No generator changes are needed.
+
 ## 2. Prepare RT and RelBench caches
 
 From this RT repository, with the same exported `DATA` variable:
@@ -59,8 +136,12 @@ make preprocess-synthetic CORPUS=local-orig
 make preprocess-synthetic CORPUS=local-quant
 make preprocess-synthetic CORPUS=global-orig
 make preprocess-synthetic CORPUS=global-quant
+make preprocess-synthetic CORPUS=global-direct
+make preprocess-synthetic CORPUS=global-quant-text
 make preprocess-synthetic CORPUS=holdout-val
 ```
+
+**Nullable foreign keys.** The native preprocessor records FK column order in `table_info.json` and leaves a `-1` hole for each null. Older packed caches also work with the binary FK predicate. Use a fresh `DATA` root when rebuilding caches with a changed native binary.
 
 If your cluster already has the Parquet files, place or link them at the documented `relbench/raw` paths and start with preprocessing. Preprocessing defaults to `cuda:0` for MiniLM. Use `EMBED_DEVICE=cpu` on a CPU allocation or `MODEL_PATH=/shared/models/all-MiniLM-L12-v2` with a local copy of the model. Each ready database cache can be reused on retry.
 
@@ -70,7 +151,7 @@ The `forecast-v1` cache and result names allow archived evaluations to coexist w
 
 After `make native`, run `.venv/bin/python -m unittest discover -s test` to exercise the forecast policy on a local fixture. Set `RT_TEST_NATIVE_BIN` if the native binary lives outside the default build path.
 
-## 3. Train, evaluate, and summarize in RT
+## 3. Train, evaluate, and summarize in RT-Transport
 
 Run each corpus in its own GPU allocation using the same seed. Example:
 
@@ -80,12 +161,11 @@ make evaluate CORPUS=local-orig SEED=0 RUN=pilot EVAL=amazon
 make evaluate CORPUS=local-orig SEED=0 RUN=pilot EVAL=synthetic HOLDOUT=holdout-val
 ```
 
-Evaluate PluRel's released Table 1 synthetic-only checkpoint with the same settings as the ablation checkpoints. The run name keeps its results separate from other summaries.
+For an external RT-Transport checkpoint, match the original FK width and ablation settings. The run name keeps its results separate from other summaries.
 
 ```sh
-make evaluate CORPUS=plurel-paper RUN=plurel-paper EVAL=amazon \
-  CHECKPOINT=/path/to/synthetic-pretrain_rdb_1024_size_4b.pt \
-  BATCH=128 CONTEXT=1024 WIDTH=128
+make evaluate CORPUS=global-quant RUN=external-transport EVAL=amazon \
+  CHECKPOINT=/path/to/model.pt BATCH=32 CONTEXT=1024 WIDTH=128
 ```
 
 ### GPU controls
@@ -108,6 +188,8 @@ make train CORPUS=global-quant RUN=pilot GPUS=2 GPU_IDS=0,2 BATCH=128 STEPS=1908
 In Slurm, leave `GPU_IDS` unset to use the scheduler's visible GPUs, and add the account and partition flags required by your cluster. On a standalone machine, `GPU_IDS` sets `CUDA_VISIBLE_DEVICES` and the workers use the listed devices in order. For single-GPU runs and evaluation, `DEVICE=cuda:0` selects the first visible GPU. `EMBED_DEVICE` controls preprocessing.
 
 Resume with the same run identifiers, global batch size, `STEPS`, and training settings plus `RESUME=1`. `resume.pt` is updated every `CHECKPOINT_EVERY` steps (default `250`) and preserves model, optimizer, scheduler, and the position in the global sampler. You can change `GPUS` on resume if the global batch divides evenly. GPU count changes can affect floating-point rounding. Run metadata records the latest worker count and batch per worker.
+
+Use fresh run names for all three models. Earlier checkpoints with tied attention weights are incompatible, including those trained with rotations disabled. Full attention uses a `_full_attention_v2` marker and the masked control uses `_masked_control_v2`. Exact resume checks the source and sampler hashes. Resume older runs in their original checkout and environment.
 
 ### Checkpoint saving
 

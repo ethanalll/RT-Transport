@@ -24,8 +24,9 @@ SAVE_EVERY ?= 2000
 SAVE_STEPS ?=
 SAVE_DIR ?=
 STEP ?=
-RORE ?= 1
-REL_BIAS ?= 1
+FK_SLOTS ?= 5
+MASKED_CONTROL ?= 0
+ROTATIONS ?= $(if $(filter 1,$(MASKED_CONTROL)),0,1)
 ROW_POOL ?= 0
 POOL_AFTER ?= 2
 NATIVE_BIN ?= $(CURDIR)/rustler/target/release/rustler
@@ -36,15 +37,21 @@ train_command = $(if $(filter 1,$(GPUS)),$(experiment),$(PYTHON) -m torch.distri
 data_command = $(PYTHON) -m rt.experiment_data
 run_args = --data-root "$(DATA)" --corpus "$(CORPUS)" --run "$(RUN)" --seed "$(SEED)" --data-seed "$(DATA_SEED)"
 batch_args = --device "$(DEVICE)" --batch "$(BATCH)" --context "$(CONTEXT)" --width "$(WIDTH)"
-arch_args = --rore "$(RORE)" --rel-bias "$(REL_BIAS)" --row-pool "$(ROW_POOL)" --pool-after "$(POOL_AFTER)"
+model_args = --fk-slots "$(FK_SLOTS)" --masked-control "$(MASKED_CONTROL)" --rotations "$(ROTATIONS)" --row-pool "$(ROW_POOL)" --pool-after "$(POOL_AFTER)"
 save_args = --save-every "$(SAVE_EVERY)" $(if $(strip $(SAVE_STEPS)),--save-steps "$(SAVE_STEPS)") $(if $(strip $(SAVE_DIR)),--save-dir "$(SAVE_DIR)")
 prepare_args = --data-root "$(DATA)" --device "$(EMBED_DEVICE)" --native-bin "$(NATIVE_BIN)" $(if $(MODEL_PATH),--model-path "$(MODEL_PATH)")
 eval_args = --eval "$(EVAL)" --holdout "$(HOLDOUT)" $(if $(EVAL_BATCHES),--eval-batches "$(EVAL_BATCHES)")
 
-.PHONY: help setup native download-relbench preprocess-relbench preprocess-synthetic train evaluate summarize check-model
+.PHONY: help setup native download-relbench preprocess-relbench preprocess-synthetic train evaluate summarize check-model train-paired evaluate-paired compare
 help:
 	@echo 'See EXPERIMENTS.md for setup, storage layout and example Slurm jobs.'
 	@echo '  make setup native'
+	@echo '  make check-model DEVICE=cpu'
+	@echo '  RT-Transport defaults to FK_SLOTS=5 ROTATIONS=1 ROW_POOL=0 POOL_AFTER=2.'
+	@echo '  Use MASKED_CONTROL=1 only for the matched masked baseline.'
+	@echo '  make train-paired RUN=pilot CORPUS=global-quantile SEED=0 GPUS=4'
+	@echo '  make evaluate-paired RUN=pilot CORPUS=global-quantile SEED=0 EVAL=amazon'
+	@echo '  make compare RUN=pilot CORPUS=global-quantile SEED=0 EVAL=amazon'
 	@echo '  make download-relbench EVAL=amazon'
 	@echo '  make preprocess-relbench EVAL=amazon'
 	@echo '  make preprocess-synthetic CORPUS=global-quantile'
@@ -71,13 +78,23 @@ preprocess-synthetic:
 	$(gpu_env) $(data_command) preprocess $(prepare_args) --source synthetic --corpus "$(CORPUS)"
 
 train:
-	$(gpu_env) $(train_command) train $(run_args) $(batch_args) $(arch_args) --steps "$(STEPS)" --checkpoint-every "$(CHECKPOINT_EVERY)" $(save_args) $(if $(filter 1,$(RESUME)),--resume) $(if $(filter 1,$(COMPILE)),--compile)
+	$(gpu_env) $(train_command) train $(run_args) $(batch_args) $(model_args) --steps "$(STEPS)" --checkpoint-every "$(CHECKPOINT_EVERY)" $(save_args) $(if $(filter 1,$(RESUME)),--resume) $(if $(filter 1,$(COMPILE)),--compile)
 
 evaluate:
-	$(gpu_env) $(experiment) evaluate $(run_args) $(batch_args) $(arch_args) $(eval_args) $(if $(strip $(SAVE_DIR)),--save-dir "$(SAVE_DIR)") $(if $(strip $(STEP)),--step "$(STEP)") $(if $(CHECKPOINT),--checkpoint "$(CHECKPOINT)")
+	$(gpu_env) $(experiment) evaluate $(run_args) $(batch_args) $(model_args) $(eval_args) $(if $(strip $(SAVE_DIR)),--save-dir "$(SAVE_DIR)") $(if $(strip $(STEP)),--step "$(STEP)") $(if $(CHECKPOINT),--checkpoint "$(CHECKPOINT)")
 
 summarize:
-	$(experiment) summarize $(run_args) $(eval_args) $(if $(CORPORA),--corpora "$(CORPORA)")
+	$(experiment) summarize $(run_args) $(model_args) $(eval_args) $(if $(CORPORA),--corpora "$(CORPORA)")
+
+# Use the normal runner and separate run directories for all three arms.
+train-paired evaluate-paired:
+	@test -z "$(strip $(SAVE_DIR) $(STEP) $(CHECKPOINT) $(EVAL_BATCHES))" || { echo 'Paired runs use per-run checkpoints and complete evaluations of the final weights.' >&2; exit 1; }
+	$(MAKE) $(@:-paired=) RUN="$(RUN)-masked" MASKED_CONTROL=1 ROTATIONS=0 ROW_POOL=0
+	$(MAKE) $(@:-paired=) RUN="$(RUN)-full" MASKED_CONTROL=0 ROTATIONS=0 ROW_POOL=0
+	$(MAKE) $(@:-paired=) RUN="$(RUN)-rotated" MASKED_CONTROL=0 ROTATIONS=1 ROW_POOL=0
+
+compare:
+	$(experiment) compare $(run_args) $(eval_args) $(if $(strip $(STEP)),--step "$(STEP)") $(if $(CHECKPOINT),--checkpoint "$(CHECKPOINT)")
 
 check-model:
-	$(gpu_env) $(experiment) check-model --device "$(DEVICE)" $(arch_args) $(if $(CHECKPOINT),--checkpoint "$(CHECKPOINT)")
+	$(gpu_env) $(experiment) check-model --device "$(DEVICE)" $(model_args) $(if $(CHECKPOINT),--checkpoint "$(CHECKPOINT)")

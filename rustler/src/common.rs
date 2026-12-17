@@ -8,6 +8,8 @@ use serde::{Deserialize as SerdeDeserialize, Serialize as SerdeSerialize};
 pub struct TableInfo {
     pub node_idx_offset: i32,
     pub num_nodes: i32,
+    // Source FK columns in the slot order used by f2p_nbr_idxs.
+    pub fk_slots: Vec<String>,
 }
 
 #[derive(Archive, Deserialize, Serialize, Hash, Eq, PartialEq, Default, Clone, Debug)]

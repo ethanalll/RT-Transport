@@ -18,7 +18,10 @@ class FlexTest(unittest.TestCase):
             (MaskedControl, False),
         ):
             with self.subTest(model=cls.__name__, rotated=rotated):
-                model = cls(2, 16, 384, 2, 32, max_f2p_nbrs=2, use_rotations=rotated)
+                model = cls(
+                    2, 16, 384, 2, 32, max_f2p_nbrs=2,
+                    use_rotations=rotated, use_flex=False,
+                )
                 loss, predictions = model(batch)
                 loss.backward()
                 expected = {n: p.grad for n, p in model.named_parameters()}

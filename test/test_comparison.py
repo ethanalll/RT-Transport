@@ -82,32 +82,41 @@ class MaskedControlTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(result).all())
 
     def test_identity_rotation_and_full_have_matching_backbone_gradients(self):
-        for dtype in (torch.float32, torch.bfloat16):
-            batch = fixture()
-            batch = {
-                k: v.to(dtype) if v.is_floating_point() else v for k, v in batch.items()
-            }
-            models = []
-            for rotate in (False, True):
-                torch.manual_seed(7)
-                model = RelationalTransformer(
-                    **SMALL, use_rotations=rotate, max_f2p_nbrs=2
-                ).to(dtype)
-                if rotate:
-                    with torch.no_grad():
-                        for block in model.blocks:
-                            block.angles.zero_()
-                loss, predictions = model(batch)
-                loss.backward()
-                models.append((model, predictions))
-            (plain, expected), (rotated, actual) = models
+        for flex in (False, True):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(flex=flex, dtype=dtype):
+                    self._check_identity(flex, dtype)
+
+    def _check_identity(self, flex, dtype):
+        batch = fixture()
+        batch = {
+            k: v.to(dtype) if v.is_floating_point() else v for k, v in batch.items()
+        }
+        models = []
+        for rotate in (False, True):
+            torch.manual_seed(7)
+            model = RelationalTransformer(
+                **SMALL, use_rotations=rotate, max_f2p_nbrs=2, use_flex=flex
+            ).to(dtype)
+            if rotate:
+                with torch.no_grad():
+                    for block in model.blocks:
+                        block.angles.zero_()
+            loss, predictions = model(batch)
+            loss.backward()
+            models.append((model, predictions))
+        (plain, expected), (rotated, actual) = models
+        # FlexAttention reduces keys in bank order, changing rounding at identity.
+        if flex:
+            torch.testing.assert_close(actual, expected)
+        else:
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            for name, p in plain.named_parameters():
-                # Separate key banks can sum partial derivatives in a different order.
-                atol = 1e-5 if dtype == torch.float32 else 0.01
-                torch.testing.assert_close(
-                    p.grad, rotated.get_parameter(name).grad, atol=atol, rtol=atol
-                )
+        for name, p in plain.named_parameters():
+            # Separate key banks can sum partial derivatives in a different order.
+            atol = 1e-5 if dtype == torch.float32 else 0.01
+            torch.testing.assert_close(
+                p.grad, rotated.get_parameter(name).grad, atol=atol, rtol=atol
+            )
 
     @unittest.skipUnless(ORIGINAL.is_file(), "sibling PluRel checkout unavailable")
     def test_against_unmodified_original_masked_rt(self):
@@ -272,6 +281,11 @@ class PairedReportTest(unittest.TestCase):
         self.assertAlmostEqual(group["score"]["rotated_minus_full"], 0.3)
         self.assertAlmostEqual(group["score"]["rotated_minus_masked"], 0.2)
         self.assertAlmostEqual(group["loss"]["full"], 0.2)
+
+    def test_reject_wrong_backend(self):
+        self.args.flex = 0
+        with self.assertRaisesRegex(ValueError, "FLEX"):
+            self.report()
 
     def test_reject_unmatched_comparisons(self):
         for file, key, value in (

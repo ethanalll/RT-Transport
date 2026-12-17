@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 
+from rt import DEFAULT_FK_SLOTS
 from rt.experiment import batch_for, build_model, dataset, read_json
 
 
@@ -15,24 +16,31 @@ def main():
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--context", type=int, default=1024)
     parser.add_argument("--width", type=int, default=128)
+    parser.add_argument("--fk-slots", type=int, default=DEFAULT_FK_SLOTS)
+    parser.add_argument(
+        "--compile", action=argparse.BooleanOptionalAction, default=True,
+        help="Compile both outer models (default on)",
+    )
     args = parser.parse_args()
     print(torch.cuda.get_device_name(), torch.__version__, args)
     torch.manual_seed(0)
     tasks = read_json(args.corpus / "corpus.json")["tasks"]
     data = dataset(args.corpus, tasks, "train", vars(args), shuffle_seed=0)
-    model = build_model(torch.device("cuda"))
+    model = build_model(torch.device("cuda"), args)
+    forward = torch.compile(model, dynamic=False) if args.compile else model
     batch = batch_for(model, data[0])
     print("valid fraction", (~batch["is_padding"]).float().mean().item())
 
     def step():
         model.zero_grad(set_to_none=True)
-        loss, _ = model(batch)
+        loss, _ = forward(batch)
         loss.backward()
         return loss.detach()
 
     times = {False: [], True: []}
     for flex in (False, True, True, False):
         model.use_flex = flex
+        print("warming up", "flex" if flex else "chunked", flush=True)
         for _ in range(2):
             loss = step()
         torch.cuda.synchronize()

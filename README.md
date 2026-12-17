@@ -18,11 +18,17 @@ Each head in each block learns four block-diagonal SO(4) rotations. Values pass 
 
 **Checkpoint change.** Start a fresh run. Checkpoints from the previous weight-sharing architecture are incompatible.
 
+## Attention backend
+
+New CUDA training runs use **FlexAttention and outer model compilation** by default. The rotated stages concatenate two, three and two key banks respectively. A block mask selects one copy per valid query–key pair, preserving a single softmax. CPU runs use FlexAttention without outer compilation.
+
+For an existing pre-Flex run, keep its original checkout and environment for exact resume. Start a new `RUN` to switch backends. Use `FLEX=0` to evaluate older chunked runs. See [backend selection and the H100 benchmark](EXPERIMENTS.md#attention-backends) before sizing a job.
+
 ## Comparing against masked RT
 
 The [paired experiment](EXPERIMENTS.md#paired-comparison-with-masked-rt) runs a masked control with the original RT architecture, unrotated full attention, and full attention with rotations. The first two models each have 19,189,635 parameters. Rotations add 18,432 learned scalars. All three use the same initial backbone weights, attention implementation, optimizer and data budget. The default model always uses full attention.
 
-Use `make train-paired`, `make evaluate-paired` and `make compare` with the same `RUN`, `CORPUS`, `SEED` and `DATA_SEED`. The comparison checks the actual sample order, final weights and task coverage. The masked control is tested directly against the original [PluRel-compatible RT](../relational-transformer/) with the same initialization.
+Use `make train-paired`, `make evaluate-paired` and `make compare` with the same `RUN`, `CORPUS`, `SEED`, `DATA_SEED` and `FLEX`. The comparison checks the actual sample order, final weights and task coverage. The masked control is tested directly against the original [PluRel-compatible RT](../relational-transformer/) with the same initialization.
 
 ## Quick start
 
@@ -52,13 +58,15 @@ The summary is written to `$DATA/runs/smoke/summary-synthetic.csv`. Use a new `R
 
 | Make option | Default | Effect |
 | --- | --- | --- |
+| `FLEX` | `1` | Use FlexAttention. Set to `0` for the chunked reference backend. |
+| `COMPILE` | `1` on CUDA, `0` on CPU | Compile the outer model for training and both arms of `make bench-flex`. Keep this fixed on resume. |
 | `FK_SLOTS` | `5` | Set to at least the maximum number of foreign keys in any training or evaluation table. |
 | `ROTATIONS` | `1` | Set to `0` to run ordinary full attention with independent projections in each stage. |
 | `MASKED_CONTROL` | `0` | Set to `1` only for the isolated masked control. This defaults to `ROTATIONS=0` and requires `ROW_POOL=0`. |
 | `ROW_POOL` | `0` | Set to `1` to pool non-target cells within each row. |
 | `POOL_AFTER` | `2` | Number of full cell-level blocks before pooling. |
 
-Keep these settings consistent across training, evaluation and summary. The model checks all non-null FK slots. Slot order and duplicate references have no effect on the pair categories.
+Keep model flags consistent across training, evaluation and summary. Evaluation does not compile the outer model. The model checks all non-null FK slots. Slot order and duplicate references have no effect on the pair categories.
 
 ## Upstream work
 

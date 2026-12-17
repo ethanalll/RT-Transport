@@ -14,7 +14,7 @@ RT-Transport uses full attention with stage-specific SO(4) key rotations for rel
 | --- | --- |
 | `rt/pooling.py` | Optional attention-weighted pooling within rows, preserving target-column cells, masked cells and FK metadata. |
 | `rt/model.py` | `RelationalTransformer`, cell embeddings, `TransportBlock`, SwiGLU FFN and masked losses. |
-| `rt/transport.py` | Pair categories, four SO(4) key rotations per head and block, full attention with query chunking, independent projections. |
+| `rt/transport.py` | Pair categories, four SO(4) key rotations per head and block, expanded-key FlexAttention and chunked reference attention, independent projections. |
 | `rt/masked_control.py` | Isolated comparison model using the original structural visibility rules and exactly the same backbone as unrotated full attention. |
 | `rt/comparison.py` | Hash backbone initialization and samples, check paired final evaluations and report per-seed task differences. |
 | `rt/data.py` | `RelationalDataset` wraps the native sampler, resolves table and column metadata, reinterprets `bfloat16` arrays, shapes `f2p_nbr_idxs` to `(B, S, FK_SLOTS)` and attaches RelBench forecast rules. |
@@ -25,7 +25,8 @@ RT-Transport uses full attention with stage-specific SO(4) key rotations for rel
 | `rustler/src/pre.rs` | Native Parquet preprocessor CLI (`rustler pre`). Applies RelBench schema/type fixups, computes column normalization (optionally filtered by `--stats-cutoff`), and writes `nodes.rkyv`, `offsets.rkyv`, timestamp-sorted `p2f_adj.rkyv`, `text.json`, `text_map.json`, `column_index.json`, `table_info.json`. |
 | `rustler/src/fly.rs` | PyO3 `Sampler` (`import rustler`). Mmaps `rkyv` caches and `bfloat16` text embeddings, shuffles target items per epoch, collects BFS contexts (`f2p_ftr` stack + breadth-first `p2f_ftr` with `max_bfs_width` subsampling), enforces `ForecastPolicy`, and packs column-sorted cell sequences. |
 | `rustler/src/lib.rs`, `rustler/src/main.rs` | PyO3 module export (`rustler.Sampler`) and standalone `rustler` CLI entrypoint (`pre` / `fly`). |
-| `test/test_transport.py`, `test/test_model.py` | Dense reference gradients, uniform and identity controls, FK predicates, pooling, padding and ablations. |
+| `scripts/bench_flex.py` | Single-GPU forward/backward comparison on one resident batch with matching outer compilation. |
+| `test/test_flex.py`, `test/test_transport.py`, `test/test_model.py` | Dense reference gradients, uniform and identity controls, FK predicates, pooling, padding and ablations. |
 | `test/test_comparison.py` | Matched initialization, sibling masked RT equivalence, strict control checkpoints and comparison rejection tests. |
 | `test/test_relbench_forecast.py` | End-to-end leakage test exercising real `rustler pre`, `rustler.Sampler`, `RelationalTransformer`, and `score()` on a multi-table fixture. |
 
@@ -37,7 +38,9 @@ RT-Transport uses full attention with stage-specific SO(4) key rotations for rel
 - Each block has three independent pre-norm residual full-attention stages followed by one SwiGLU. Give each stage its own Q/K/V/output projections and Q/K RMSNorm. Initialize rotation parameters after all backbone weights to match the original RT at the same seed. Compute pair categories once per resolution and rebuild them after optional pooling.
 - Give every valid key exactly one logit per query. Only padding may be excluded. Keep values unrotated and omit structural biases. Any matching non-null FK suffices. Duplicate matches share a single category.
 - Column uses identity for the same table and column. Feature uses identity for the same row, including self-links, and separate rotations for referenced parents and other rows. Neighbor uses identity for referencing children. Column and neighbor each learn one rotation for remaining pairs. A query without children retains full attention.
-- Keep `FK_SLOTS`, `MASKED_CONTROL`, `ROTATIONS`, `ROW_POOL` and `POOL_AFTER` consistent across training, resume, evaluation and summary. Full attention requires `_full_attention_v2` and the isolated control requires `_masked_control_v2`.
+- Default to `FLEX=1` (`--flex 1`, `use_flex=True`). Build one mask per stage and resolution. Select exactly one expanded key per valid pair and repeat unrotated values in bank order. Use `FLEX=0` for the chunked reference and for old metadata missing `use_flex`.
+- CUDA training defaults to `COMPILE=1` and CPU to `COMPILE=0`. This controls outer training compilation. CUDA FlexAttention compiles its kernels independently. Match compilation in throughput comparisons. Use a fresh run when changing backend, compilation mode or source. Preserve the original checkout for existing runs.
+- Keep `FLEX`, `FK_SLOTS`, `MASKED_CONTROL`, `ROTATIONS`, `ROW_POOL` and `POOL_AFTER` consistent across training, resume, evaluation and summary. Full attention requires `_full_attention_v2` and the isolated control requires `_masked_control_v2`.
 - Keep structural exclusion confined to the explicit `MASKED_CONTROL=1` experiment. It uses the original RT parameter layout and gives zero update for an empty neighborhood. Keep all three models on the same score kernel. Never load a control as a full-attention model.
 - Existing packed FK caches remain readable. New preprocessing preserves null slots as `-1` and records column order in `table_info.json`. FK width affects sampler capacity only.
 - Losses: Huber loss on `number`/`datetime`, BCE-with-logits on `boolean` (`(y > 0).float()`), and masked `text` raises `ValueError`. Sequence loss averages over masked cells per non-empty context.
@@ -119,9 +122,12 @@ Use `EMBED_DEVICE=cpu` for CPU preprocessing and `MODEL_PATH=/path/to/all-MiniLM
 1. **Model & checkpoint parity**:
    ```sh
    make check-model DEVICE=cpu
+   make check-model DEVICE=cpu FLEX=0
    make check-model DEVICE=cpu MASKED_CONTROL=1
    make check-model DEVICE=cpu ROTATIONS=0
    ```
+   For backend changes, run `.venv/bin/python -m unittest test.test_flex`. On an allocated GPU use `make bench-flex CORPUS=global-quantile COMPILE=1 BATCH=128 CONTEXT=1024` with a preprocessed corpus and the intended per-worker batch. Report the benchmark separately from end-to-end throughput.
+
 2. **RelBench forecast leakage tests** (requires `make native` first; override binary path via `RT_TEST_NATIVE_BIN`):
    ```sh
    .venv/bin/python -m unittest discover -s test

@@ -44,7 +44,7 @@ For each head, select the key transform `Rᵢⱼ` from the table above and compu
 
 A foreign key matches if any non-null slot points to the other row. Multiple matches produce one entry. Same-row identity takes precedence at the feature stage. In the neighbor stage a query with no children uses the learned rotation for every key. The native sampler still collects a bounded BFS context and enforces forecast visibility before the model runs.
 
-Keep `FK_SLOTS`, `ROTATIONS`, `ROW_POOL` and `POOL_AFTER` consistent across training, resume, checkpoint checks, evaluation and summary. For the rotation-only comparison, use separate run names with `ROTATIONS=1` and `ROTATIONS=0`, identical seeds and `ROW_POOL=0`. Common weights initialize identically. The control uses ordinary full attention. Optional `ROW_POOL=1 POOL_AFTER=2` compresses non-target cells after two blocks and recomputes categories for the remaining tokens.
+Keep `FLEX`, `FK_SLOTS`, `MASKED_CONTROL`, `ROTATIONS`, `ROW_POOL` and `POOL_AFTER` consistent across training, resume, checkpoint checks, evaluation and summary. For the rotation-only comparison, use separate run names with `ROTATIONS=1` and `ROTATIONS=0`, identical seeds and `ROW_POOL=0`. Common weights initialize identically. The control uses ordinary full attention. Optional `ROW_POOL=1 POOL_AFTER=2` compresses non-target cells after two blocks and recomputes categories for the remaining tokens.
 
 **Example** after generating and preprocessing `global-quant` and `holdout-val` with the shared `DATA` root below, run from `RT-Transport/` in a GPU allocation.
 
@@ -55,17 +55,35 @@ make evaluate RUN=transport-pilot CORPUS=global-quant SEED=0 EVAL=synthetic HOLD
 make summarize RUN=transport-pilot EVAL=synthetic
 ```
 
-The implementation rotates keys once per category. It selects scalar scores before softmax, avoiding per-pair rotation matrices. Attention remains quadratic in context length. Queries are processed in chunks of 128 against the complete key sequence. For longer sequences, backpropagation recomputes score chunks to reduce activation storage. Measure memory and throughput before scaling a GPU job.
+## Attention backends
 
-For a local FlexAttention trial, pass `use_flex=True` to `RelationalTransformer` or `MaskedControl` in Python. The experiment CLI still uses chunked attention. The rotated variant concatenates key banks and repeats values, with one visible copy per valid pair. Masks are shared across blocks at each resolution. Run `.venv/bin/python -m unittest test.test_flex` for CPU parity. CUDA uses compiled FlexAttention. To benchmark one GPU, run
+New experiments default to `FLEX=1` (`--flex 1`, Python `use_flex=True`). The rotated model concatenates identity and rotated key banks and repeats the unrotated values. The column, feature and neighbor stages use 2, 3 and 2 banks respectively. Each mask admits exactly one copy per valid pair, preserving one softmax over the original keys. Masks are shared across blocks and rebuilt after pooling. Unrotated and masked controls use a single bank. `FLEX=0` selects the reference implementation with 128-query chunks and activation recomputation for longer contexts.
+
+`COMPILE=1` (`--compile`) compiles the outer training model on CUDA by default. CPU defaults to `COMPILE=0` (`--no-compile`). CUDA FlexAttention and block mask construction still use compiled kernels when outer compilation is off, including evaluation. Expect compilation overhead during warmup. For a matched comparison, keep `COMPILE` fixed and vary only `FLEX` in separate runs.
 
 ```sh
-.venv/bin/python -m scripts.bench_flex "$DATA/synthetic/pre/$CORPUS"
+# One CUDA device, one resident batch, both backends
+make bench-flex CORPUS=global-quantile-text BATCH=128 CONTEXT=1024 WIDTH=128 COMPILE=1
+
+# New experiments on a preprocessed corpus
+make train CORPUS=global-quantile-text RUN=flex-pilot FLEX=1 COMPILE=1
+make train CORPUS=global-quantile-text RUN=chunked-pilot FLEX=0 COMPILE=1
 ```
 
-The benchmark reuses one device-resident batch and fixed initial weights. Each of four rounds (chunked, FlexAttention, FlexAttention, chunked) includes two warmups and five synchronized measurements of forward and backward including mask construction. It excludes compilation warmup, sampling, optimizer updates and distributed communication.
+The benchmark uses one GPU and the rotated model with pooling disabled. Set `BATCH` to the intended **per-worker** batch. It reuses the same initial weights and sampled batch in four rounds (chunked, FlexAttention, FlexAttention, chunked). Each round has two warmups and five synchronized forward/backward measurements including mask construction. It checks loss and gradient similarity. Timings exclude initial compilation, data loading, optimizer updates and distributed communication.
 
-On one H100 80 GB with PyTorch 2.8.0+cu128, BF16, global-quantile-text, batch 128, context 1024 and width 128, median time fell from 7655 to 1441 ms (5.31×). Chunked round medians varied from 6414 to 8614 ms, so remeasure on the target machine. Peak allocated memory increased from about 60.6 to 65.6 GiB. Gradient cosine similarity was 0.99997. This measures one batch, not convergence or full training throughput.
+On one H100 80 GB with PyTorch 2.8.0+cu128 and BF16, the command above gave the following measurements.
+
+| Backend | Median forward + backward | Peak allocated memory |
+| --- | ---: | ---: |
+| Compiled chunked | 1,163 ms | 49.5 GiB |
+| Compiled FlexAttention | 762 ms | 40.0 GiB |
+
+This was a **1.53×** speedup for the measured computation. Gradient cosine similarity was 0.99997. The earlier 5.31× result used `COMPILE=0` for the outer models and does not estimate the benefit over compiled chunked training. Remeasure for other shapes and hardware.
+
+Keep `FLEX` fixed through evaluation, summary and comparison. Older metadata without `use_flex` is treated as `FLEX=0`. Raw weights alone do not record the backend. Exact resume also requires the same `COMPILE`, source and revision. Leave existing runs in their original checkout and start a fresh `RUN` for these defaults.
+
+### CPU smoke test
 
 For a full CPU smoke run use `TINY=1 COUNT=4` during generation, `EMBED_DEVICE=cpu` during preprocessing and the following commands.
 
@@ -78,7 +96,7 @@ make summarize RUN=transport-smoke EVAL=synthetic
 
 ## Paired comparison with masked RT
 
-All three models use the original 12-block RT backbone. Each block contains three independent pre-norm residual attention stages and one SwiGLU. Each stage has its own Q/K/V/O and Q/K RMSNorm. All use the same chunked score calculation, softmax precision and recomputation. Pooling stays off. Only the experimental control uses hard structural exclusion.
+All three models use the original 12-block RT backbone. Each block contains three independent pre-norm residual attention stages and one SwiGLU. Each stage has its own Q/K/V/O and Q/K RMSNorm. All use the same `FLEX` setting and training compilation mode. Pooling stays off. Only the experimental control uses hard structural exclusion.
 
 | Run suffix | Settings for individual commands | Parameters | What changes |
 | --- | --- | ---: | --- |
@@ -86,7 +104,7 @@ All three models use the original 12-block RT backbone. Each block contains thre
 | `-full` | `ROTATIONS=0` | 19,189,635 | Remove structural exclusion and keep all valid cells visible |
 | `-rotated` | `ROTATIONS=1` | 19,208,067 | Add four SO(4) transforms per block and head |
 
-The masked control permits same-table, same-column keys at the column stage. Feature permits the same row and referenced parents. Neighbor permits referencing children, with zero update for an empty neighborhood. All three models initialize the backbone in the original RT order. The rotated model initializes its SO(4) parameters last. The sibling equivalence test checks the initial weights, masks, outputs, loss and gradients against unmodified RT. The sibling uses a different attention kernel, so small rounding differences are expected.
+The masked control permits same-table, same-column keys at the column stage. Feature permits the same row and referenced parents. Neighbor permits referencing children, with zero update for an empty neighborhood. All three models initialize the backbone in the original RT order. The rotated model initializes its SO(4) parameters last. The sibling equivalence test checks the initial weights, masks, outputs, loss and gradients against unmodified RT. Kernel and reduction order differences can cause small rounding differences.
 
 After preprocessing once, run the following from RT-Transport with a shared absolute `DATA` root. This example uses one GPU allocation with four workers for training and one GPU for evaluation. Each paired target runs its three jobs in sequence. Choose the same training budget and seeds in advance for every model.
 

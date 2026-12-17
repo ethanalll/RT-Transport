@@ -53,6 +53,11 @@ def _read_arm(path, arm, args, name, train_hash, eval_hash, tasks):
         evaluation.pop("model") == dims, path, "Evaluation model differs from training"
     )
     _require(
+        dims.get("use_flex", False) == bool(getattr(args, "flex", True)),
+        path,
+        "Attention backend differs from FLEX",
+    )
+    _require(
         dims.get("attention_layout") == "independent"
         and dims.pop("masked_control", False) == (arm == "masked")
         and dims.pop("use_rotations") == (arm == "rotated")

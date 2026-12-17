@@ -63,6 +63,7 @@ def model_dims(args=None) -> dict:
         DIMS,
         attention_layout="independent",
         max_f2p_nbrs=getattr(args, "fk_slots", DEFAULT_FK_SLOTS),
+        use_flex=bool(getattr(args, "flex", True)),
         use_rotations=bool(getattr(args, "rotations", not control)),
         row_pool=bool(getattr(args, "row_pool", False)),
         pool_after=getattr(args, "pool_after", 2),
@@ -73,9 +74,12 @@ def model_dims(args=None) -> dict:
 
 
 def check_model_config(recorded, expected, source):
+    # Older experiments always used chunked attention.
+    if recorded is not None and "use_flex" not in recorded:
+        recorded = dict(recorded, use_flex=False)
     if recorded != expected:
         raise ValueError(
-            f"Model settings mismatch in {source}. Check MASKED_CONTROL, FK_SLOTS, ROTATIONS, "
+            f"Model settings mismatch in {source}. Check FLEX, MASKED_CONTROL, FK_SLOTS, ROTATIONS, "
             "ROW_POOL and POOL_AFTER, or choose a separate RUN and SAVE_DIR."
         )
 
@@ -309,7 +313,8 @@ def train(args, root, out, device, rank, world_size):
         write_json(out / "config.json", {**config, "last_launch": layout})
         print(
             f"Training RT-Transport on {world_size} {device.type.upper()} worker(s), global batch {args.batch}, "
-            f"batch per worker {layout['batch_per_worker']}",
+            f"batch per worker {layout['batch_per_worker']}, "
+            f"flex={args.flex} compile={int(args.compile)}",
             flush=True,
         )
     save_steps = parse_save_steps(args.save_steps)
@@ -670,8 +675,13 @@ def summarize(root, args):
         if missing:
             raise ValueError(f"Missing evaluation files for {missing}")
     target = base / f"summary-{name}.csv"
-    model_fields = ("rotations", "row_pool", "pool_after", "fk_slots", "masked_control")
-    model_values = [getattr(args, field, 0) for field in model_fields]
+    model_fields = (
+        "flex", "rotations", "row_pool", "pool_after", "fk_slots", "masked_control"
+    )
+    model_values = [
+        int(dims["use_flex"]), int(dims["use_rotations"]), int(dims["row_pool"]),
+        dims["pool_after"], dims["max_f2p_nbrs"], int(dims.get("masked_control", False)),
+    ]
     with target.open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(
@@ -725,16 +735,25 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--fk-slots", type=int, default=DEFAULT_FK_SLOTS)
     parser.add_argument("--masked-control", type=int, choices=(0, 1), default=0)
+    parser.add_argument(
+        "--flex", type=int, choices=(0, 1), default=1,
+        help="Use bank-masked FlexAttention (1, default) or chunked attention (0)",
+    )
     parser.add_argument("--rotations", type=int, choices=(0, 1))
     parser.add_argument("--row-pool", type=int, choices=(0, 1), default=0)
     parser.add_argument("--pool-after", type=int, default=2)
-    parser.add_argument("--compile", action="store_true")
+    parser.add_argument(
+        "--compile", action=argparse.BooleanOptionalAction,
+        help="Compile the outer training model (default on CUDA)",
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
         "--eval", choices=("amazon", "all", "synthetic"), default="amazon"
     )
     parser.add_argument("--eval-batches", type=int)
     args = parser.parse_args()
+    if args.compile is None:
+        args.compile = args.device.startswith("cuda")
     if args.rotations is None:
         args.rotations = int(not args.masked_control)
     if args.masked_control and (args.rotations or args.row_pool):
@@ -794,7 +813,7 @@ def main():
             )
         flags = (
             f"blocks={dims['num_blocks']} fk_slots={args.fk_slots} masked_control={args.masked_control} "
-            f"rotations={int(dims['use_rotations'])} "
+            f"flex={args.flex} rotations={int(dims['use_rotations'])} "
             f"row_pool={int(dims['row_pool'])}"
             + (f" pool_after={dims['pool_after']}" if dims["row_pool"] else "")
         )

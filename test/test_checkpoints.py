@@ -29,6 +29,17 @@ def transport_args():
 
 
 class CheckpointHelpersTest(unittest.TestCase):
+    def test_flex_runner_and_legacy_metadata(self):
+        args = transport_args()
+        args.flex = 0
+        legacy = experiment.model_dims(args)
+        legacy.pop("use_flex")
+        experiment.check_model_config(legacy, experiment.model_dims(args), "legacy")
+        args.flex = 1
+        self.assertTrue(experiment.build_model(torch.device("cpu"), args).use_flex)
+        with self.assertRaisesRegex(ValueError, "FLEX"):
+            experiment.check_model_config(legacy, experiment.model_dims(args), "legacy")
+
     def test_fk_slot_width_reaches_model_and_sampler(self):
         args = transport_args()
         self.assertEqual(experiment.model_dims(), experiment.model_dims(args))
@@ -158,8 +169,10 @@ class CheckpointHelpersTest(unittest.TestCase):
             with (out / "summary-synthetic.csv").open() as stream:
                 row = next(csv.DictReader(stream))
                 self.assertEqual(row["rotations"], "1")
+                self.assertEqual(row["flex"], "1")
                 self.assertEqual(row["fk_slots"], "5")
             for other in (
+                dict(result["model"], use_flex=False),
                 dict(result["model"], row_pool=True),
                 dict(result["model"], use_rotations=False),
                 dict(result["model"], max_f2p_nbrs=6),
@@ -219,6 +232,7 @@ class CheckpointHelpersTest(unittest.TestCase):
         self.assertIn("SAVE_EVERY ?= 2000", makefile)
 
         for bad_args in (
+            ["train", "--flex", "2"],
             ["train", "--save-every", "-1"],
             ["train", "--save-steps", "0"],
             ["evaluate", "--step", "0"],

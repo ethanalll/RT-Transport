@@ -63,7 +63,7 @@ def _score_chunk(q, v, categories, invalid, *banks):
 
 
 def chunked_attention(q, v, banks, categories, invalid, *, chunk_size=128):
-    """Use the same dot products, softmax precision and recomputation in all trials.
+    """Reference backend for rotated, unrotated and structurally masked attention.
 
     invalid has shape [B,1,1,S] for key padding, [B,1,S,S] for the masked control.
     """

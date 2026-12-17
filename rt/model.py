@@ -61,7 +61,7 @@ class RelationalTransformer(nn.Module):
         d_ff: int,
         *,
         use_rotations: bool = True,
-        use_flex: bool = False,
+        use_flex: bool = True,
         row_pool: bool = False,
         pool_after: int = 2,
         max_f2p_nbrs: int = DEFAULT_FK_SLOTS,

@@ -2,6 +2,7 @@
 
 import torch
 from torch import nn
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 from torch.utils.checkpoint import checkpoint
 
 
@@ -82,6 +83,34 @@ def chunked_attention(q, v, banks, categories, invalid, *, chunk_size=128):
     return torch.cat(pieces, dim=2) if len(pieces) > 1 else pieces[0]
 
 
+_cuda_flex = torch.compile(flex_attention)
+_cuda_mask = torch.compile(create_block_mask)
+
+
+def bank_mask(categories, padding, count):
+    """Select one bank per valid pair. Single-bank exclusions use True to skip."""
+    batch, length = padding.shape
+
+    def visible(b, h, q, kv):
+        key = kv % length
+        valid = ~padding[b, q] & ~padding[b, key]
+        if categories is None:
+            return valid
+        return valid & (categories[b, q, key] == kv // length)
+
+    build = _cuda_mask if padding.is_cuda else create_block_mask
+    return build(visible, batch, None, length, count * length, device=padding.device)
+
+
+def flex_banks(q, k, v, mask, rotations):
+    if rotations is not None:
+        banks = [k] + [rotate_keys(k, r) for r in rotations.unbind(0)]
+        k = torch.cat(banks, dim=2)
+        v = torch.cat([v] * len(banks), dim=2)
+    attend = _cuda_flex if q.is_cuda else flex_attention
+    return attend(q, k, v, block_mask=mask)
+
+
 def full_attention(q, k, v, categories, padding, rotations, *, chunk_size=128):
     """Every valid query compares with every valid key, including unrelated cells."""
     banks = (k,)
@@ -116,5 +145,8 @@ class TransportAttention(nn.Module):
         q = self.q_norm(heads(self.wq(x)))
         k = self.k_norm(heads(self.wk(x)))
         v = heads(self.wv(x))
-        out = self.attend(q, k, v, categories, padding, rotations)
+        if isinstance(categories, BlockMask):
+            out = flex_banks(q, k, v, categories, rotations)
+        else:
+            out = self.attend(q, k, v, categories, padding, rotations)
         return self.wo(out.transpose(1, 2).flatten(2))

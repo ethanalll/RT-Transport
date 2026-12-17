@@ -57,6 +57,16 @@ make summarize RUN=transport-pilot EVAL=synthetic
 
 The implementation rotates keys once per category. It selects scalar scores before softmax, avoiding per-pair rotation matrices. Attention remains quadratic in context length. Queries are processed in chunks of 128 against the complete key sequence. For longer sequences, backpropagation recomputes score chunks to reduce activation storage. Measure memory and throughput before scaling a GPU job.
 
+For a local FlexAttention trial, pass `use_flex=True` to `RelationalTransformer` or `MaskedControl` in Python. The experiment CLI still uses chunked attention. The rotated variant concatenates key banks and repeats values, with one visible copy per valid pair. Masks are shared across blocks at each resolution. Run `.venv/bin/python -m unittest test.test_flex` for CPU parity. CUDA uses compiled FlexAttention. To benchmark one GPU, run
+
+```sh
+.venv/bin/python -m scripts.bench_flex "$DATA/synthetic/pre/$CORPUS"
+```
+
+The benchmark reuses one device-resident batch and fixed initial weights. Each of four rounds (chunked, FlexAttention, FlexAttention, chunked) includes two warmups and five synchronized measurements of forward and backward including mask construction. It excludes compilation warmup, sampling, optimizer updates and distributed communication.
+
+On one H100 80 GB with PyTorch 2.8.0+cu128, BF16, global-quantile-text, batch 128, context 1024 and width 128, median time fell from 7655 to 1441 ms (5.31×). Chunked round medians varied from 6414 to 8614 ms, so remeasure on the target machine. Peak allocated memory increased from about 60.6 to 65.6 GiB. Gradient cosine similarity was 0.99997. This measures one batch, not convergence or full training throughput.
+
 For a full CPU smoke run use `TINY=1 COUNT=4` during generation, `EMBED_DEVICE=cpu` during preprocessing and the following commands.
 
 ```sh

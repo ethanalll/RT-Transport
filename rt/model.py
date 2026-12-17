@@ -6,7 +6,7 @@ from torch import nn
 
 from . import DEFAULT_FK_SLOTS
 from .pooling import LateRowPooler
-from .transport import TransportAttention, pair_categories, skew_symmetric_4x4
+from .transport import TransportAttention, bank_mask, pair_categories, skew_symmetric_4x4
 
 
 class FFN(nn.Module):
@@ -61,6 +61,7 @@ class RelationalTransformer(nn.Module):
         d_ff: int,
         *,
         use_rotations: bool = True,
+        use_flex: bool = False,
         row_pool: bool = False,
         pool_after: int = 2,
         max_f2p_nbrs: int = DEFAULT_FK_SLOTS,
@@ -111,6 +112,7 @@ class RelationalTransformer(nn.Module):
         self.register_buffer(self.checkpoint_marker, torch.tensor(1, dtype=torch.uint8))
         self.max_f2p_nbrs = max_f2p_nbrs
         self.use_rotations = use_rotations
+        self.use_flex = use_flex
         self.row_pooler = LateRowPooler(d_model) if row_pool else None
         self.pool_after = pool_after if row_pool else num_blocks
         self.blocks = nn.ModuleList(
@@ -142,6 +144,15 @@ class RelationalTransformer(nn.Module):
             return (None,) * 3
         return pair_categories(nodes, parents, tables, columns)
 
+    def _attention_data(self, nodes, parents, tables, columns, padding):
+        pairs = self._pair_data(nodes, parents, tables, columns, padding)
+        if not self.use_flex:
+            return pairs
+        if pairs[0] is None:
+            return (bank_mask(None, padding, 1),) * 3
+        counts = (2, 3, 2) if self.use_rotations else (1, 1, 1)
+        return tuple(bank_mask(ids, padding, n) for ids, n in zip(pairs, counts))
+
     def forward(self, batch: dict[str, torch.Tensor]):
         node_idxs = batch["node_idxs"]
         f2p_nbr_idxs = batch["f2p_nbr_idxs"]
@@ -169,7 +180,7 @@ class RelationalTransformer(nn.Module):
 
         if f2p_nbr_idxs.size(-1) != self.max_f2p_nbrs:
             raise ValueError("FK slot count does not match transport configuration")
-        categories = self._pair_data(
+        categories = self._attention_data(
             node_idxs, f2p_nbr_idxs, table_name_idxs, col_name_idxs, is_padding
         )
         for block in self.blocks[: self.pool_after]:
@@ -196,7 +207,7 @@ class RelationalTransformer(nn.Module):
                 is_targets=is_targets,
             )
 
-            categories = self._pair_data(
+            categories = self._attention_data(
                 node_pool, f2p_pool, table_pool, col_pool, pad_pool
             )
             for block in self.blocks[self.pool_after :]:
